@@ -760,7 +760,11 @@ namespace MW {
         wc.cbSize        = sizeof(wc);
         wc.lpfnWndProc   = MWindowWndProc;
         wc.lpszClassName = L"MWindow";
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        // CS_OWNDC: each window keeps a private DC for its whole lifetime, so a renderer
+        // can GetDC() once and hold the HDC (what WGL's wglMakeCurrent/SwapBuffers expect).
+        // No background brush: the renderer owns every pixel, and WM_ERASEBKGND returns 1.
+        wc.style         = CS_OWNDC;
+        wc.hbrBackground = nullptr;
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         RegisterClassExW(&wc);
 

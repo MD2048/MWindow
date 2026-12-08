@@ -279,6 +279,8 @@ WM_DEVICECHANGE         →  re-enumerate monitors (hotplug)
 ### WindowWndProc
 Handles per-window state. Registered for all real windows.
 
+The shared `MWindow` class is registered with `CS_OWNDC` and no background brush. `CS_OWNDC` gives each window a private DC that lives as long as the window, so a renderer can `GetDC(hwnd)` once and keep the HDC (WGL's `wglMakeCurrent`/`SwapBuffers` expect that). There is no brush because the renderer owns every pixel.
+
 ```
 WM_CLOSE              →  push MCloseRequestEvent only, do NOT DestroyWindow
 WM_SIZE               →  update physicalSize, logicalSize, visible flag; re-clip if capturing
