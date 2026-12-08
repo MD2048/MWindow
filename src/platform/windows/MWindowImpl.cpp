@@ -76,6 +76,13 @@ namespace MW
             GetModuleHandle(nullptr),
             nullptr
         );
+        if(!hw)
+        {
+            // Not registered, so MGlobal doesn't own it: MWindow::create() sees
+            // isAlive() == false, deletes it and returns an invalid view.
+            alive.store(false,std::memory_order_release);
+            return;
+        }
         id = global->registerWindow(reinterpret_cast<void*>(hw), this);
 
         SetWindowLongPtr(hw, GWLP_USERDATA, (LONG_PTR)global);
@@ -90,7 +97,13 @@ namespace MW
         bool hasFocus = (GetFocus() == hw);
         state2.focused = hasFocus;
         if(hasFocus)
+        {
+            // The dropped WM_SETFOCUS also never reached onFocusGained(): without this the
+            // keyboard gate stays closed. For the first window this is the app gaining focus,
+            // so it also reads the real Caps/Num Lock state at startup.
+            global->onFocusGained(id);
             global->push(MFocusChangeEvent{true}, hw);
+        }
 
         MMonitor mon = global->monitorFromHandle(MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST)).value();
         state2.desc.monitor = mon.id;
@@ -131,7 +144,7 @@ namespace MW
                 state2.windowStyle,
                 FALSE,
                 0,
-                static_cast<UINT>(global->getMonitor(id).value().dpiScale*96.0f)
+                static_cast<UINT>(global->getMonitor(state2.desc.monitor).value().dpiScale*96.0f)
             );
             SetWindowPos(hw,nullptr,
                 0,0,
@@ -158,14 +171,13 @@ namespace MW
         hwnd = hw;
     }
 
+    // Only MGlobal deletes windows, and it removes the entry from its list first,
+    // so messages DestroyWindow() sends can no longer reach this object.
     MWindowImpl::~MWindowImpl() {
         if(mouseCaptured) releaseMouseCaptureInternal();
         alive.store(false,std::memory_order_release);
         if(hwnd)
-        {
-            global->unregisterWindow(id);
             DestroyWindow(hwnd);
-        }
         hwnd = nullptr;
         if(icon_handle)
         {
@@ -214,17 +226,6 @@ namespace MW
             }
         };
 
-        if(!alive.load(std::memory_order_acquire))
-        {
-            if(mouseCaptured) releaseMouseCaptureInternal();
-            if(hwnd)
-            {
-                global->unregisterWindow(id);
-                DestroyWindow(hwnd);
-            }
-            hwnd = nullptr;
-            return;
-        }
         if(back.desc.visible != front.desc.visible)
         {
             if(back.desc.visible) 
@@ -501,7 +502,7 @@ namespace MW
         state_change.store(true,std::memory_order_release);
     }
 
-    const std::string& MWindowImpl::getTitle() const {
+    std::string MWindowImpl::getTitle() const {
         return getFrontStatePtr()->desc.title;
     }
 

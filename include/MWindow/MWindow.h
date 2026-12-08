@@ -10,10 +10,11 @@
 #include "MWindow/MCursor.h"
 
 #include <cstdint>
-#include <vector>
-#include <shared_mutex>
-#include <memory>
+#include <limits>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace MW {
 
@@ -39,7 +40,13 @@ namespace MW {
     bool isKeyHeld(MKey key);
 
     const std::vector<MDeviceState>& getInputState(); // MUST re-query per frame !!!
-    
+
+    class MWindowView;
+
+    // The window object itself. MWindow owns every instance: it is created by
+    // MWindow::create(), destroyed by the poll() after close(), and any still
+    // open are destroyed by shutdown(). User code never holds an MWindow
+    // directly: it works through MWindowView, a non-owning view of a window.
     class MWindow {
     private:
         std::mutex handler_lock;
@@ -65,8 +72,8 @@ namespace MW {
         [[nodiscard]] virtual bool isAlive() const = 0;
         [[nodiscard]] virtual bool isVisible() const = 0;  // false when minimized too
 
-        virtual void               setTitle(const std::string& title) = 0;
-        virtual const std::string& getTitle() const = 0;
+        virtual void        setTitle(const std::string& title) = 0;
+        virtual std::string getTitle() const = 0;
 
         virtual void setIcon(const MIconData& icon) = 0;
         virtual void setCursor(const MCursorData& cursor) = 0;
@@ -101,7 +108,88 @@ namespace MW {
         virtual void endMouseCapture() = 0;
         [[nodiscard]] virtual bool isMouseCaptured() const = 0;
 
-        [[nodiscard]] static std::unique_ptr<MWindow> create(const MWindowDesc& desc);
+        // MAIN-THREAD ONLY. Returns an invalid view (isAlive() == false) if the
+        // OS window could not be created.
+        [[nodiscard]] static MWindowView create(const MWindowDesc& desc);
+    };
+
+    // Non-owning view of a window: it holds only the window's id. Copy it freely,
+    // store it, capture it in handlers, pass it to other threads.
+    //
+    // Every call looks the window up first. Once the window is gone (destroyed
+    // by poll() after close(), or by shutdown()), calls do nothing and getters
+    // return default values. Ids are never reused, so an old view can never
+    // reach a newer window. A default-constructed view refers to no window.
+    //
+    // Thread rules are the same as before (see docs/Threading.md): setters are
+    // queued and safe from any thread, getters are safe from any thread, mouse
+    // capture is main-thread only. No call may race with MW::shutdown().
+    class MWindowView {
+    public:
+        static constexpr MWindowID       InvalidID        = std::numeric_limits<MWindowID>::max();
+        static constexpr MEventHandlerID InvalidHandlerID = std::numeric_limits<MEventHandlerID>::max();
+
+        MWindowView() = default;
+        explicit MWindowView(MWindowID id) : id(id) {}
+
+        [[nodiscard]] MWindowID getId() const { return id; }
+
+        bool operator==(const MWindowView& other) const { return id == other.id; }
+        bool operator!=(const MWindowView& other) const { return id != other.id; }
+
+        // Same as isAlive()
+        explicit operator bool() const { return isAlive(); }
+
+        // Returns InvalidHandlerID if the window is gone
+        MEventHandlerID registerEventHandler(MEventHandler ha) const;
+        void            unregisterEventHandler(MEventHandlerID id) const;
+
+        void show()  const;
+        void hide()  const;
+        void close() const; // request: the window is destroyed by the next poll()
+
+        // false once close() has been called, or if the window is gone
+        [[nodiscard]] bool isAlive() const;
+        [[nodiscard]] bool isVisible() const;  // false when minimized too
+
+        void        setTitle(const std::string& title) const;
+        std::string getTitle() const;
+
+        void setIcon(const MIconData& icon) const;
+        void setCursor(const MCursorData& cursor) const;
+
+        void setTextInputEnabled(bool enabled) const;
+        [[nodiscard]] bool isTextInputEnabled() const;
+
+        // Every coordinate in logical desktop space
+
+        void  resize(MSize sz) const;
+        MSize getSize() const;
+
+        void   setTopLeftCorner(MPoint p) const;
+        MPoint getTopLeftCorner() const;
+
+        MRect getRect() const;
+
+        void        setWindowMode(MWindowMode mode) const;
+        MWindowMode getWindowMode() const;
+
+        MMonitorID getCurrentMonitorID() const;
+
+        float getDpiScale() const;          // 1.0 if the window is gone
+
+        // Physical pixels - cast to an integer type
+        MSize getPhysicalSize() const;
+
+        MNativeWindow getNativeWindow() const; // null handles if the window is gone
+
+        // MAIN-THREAD ONLY
+        bool startMouseCapture(bool hideCursor = true) const;
+        void endMouseCapture() const;
+        [[nodiscard]] bool isMouseCaptured() const;
+
+    private:
+        MWindowID id = InvalidID;
     };
 }
 

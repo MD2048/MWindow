@@ -16,6 +16,7 @@
 #include <Xinput.h>
 #include <GameInput.h>
 
+#include <algorithm>
 #include <limits>
 #include <cassert>
 #include <cmath>
@@ -264,6 +265,8 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
         case WM_SETFOCUS:
         {
+            global->onFocusGained(mw->getId());
+
             if(state->focused != true)
             {
                 state->focused = true;
@@ -275,6 +278,11 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
         case WM_KILLFOCUS:
         {
+            // wParam is the window gaining focus: one of ours (handoff), a foreign one or NULL
+            // (the app lost focus; idFromHWND returns nullopt). Releases are pushed before
+            // MFocusChangeEvent{false}, so the window sees its keys go up first.
+            global->onFocusLost(mw->getId(), global->idFromHWND(reinterpret_cast<void*>(wParam)));
+
             if(state->focused != false)
             {
                 state->focused = false;
@@ -485,9 +493,10 @@ LRESULT CALLBACK NotificationWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     {
         case WM_INPUT:
         {
-            if(global->settings.ignoreUnfocusedInput && !global->getFocusedID().has_value())
-                return 0;
-
+            // Keyboard input is recorded only while one of our windows has keyboard focus
+            // (focusedWindow); otherwise it was typed into another app and is dropped below.
+            // Mouse state stays live regardless of focus. Events reach only the focused
+            // window; that is decided in push().
             UINT size = 0;
             GetRawInputData(
                 reinterpret_cast<HRAWINPUT>(lParam),
@@ -507,6 +516,13 @@ LRESULT CALLBACK NotificationWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             switch (raw->header.dwType) {
 
                 case RIM_TYPEKEYBOARD: {
+                    // Focus gate. RIM_INPUTSINK (the app was in the background) is a
+                    // per-packet backup; focusedWindow also drops packets that were queued
+                    // before a focus loss but are processed after it. break, not return,
+                    // so DefWindowProcW below still runs.
+                    if(!global->focusedWindow || GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUTSINK)
+                        break;
+
                     const auto& kb = raw->data.keyboard;
 
                     MKey key;
@@ -799,7 +815,7 @@ namespace MW {
 
     MGlobal::~MGlobal() {
         uint64_t temp{};
-        if(deviceToken)
+        if(gameInput && deviceToken)
             gameInput->UnregisterCallback(deviceToken, temp);
         if(gameInput) {
             gameInput->Release();
@@ -807,7 +823,10 @@ namespace MW {
         }
         PostMessageW(reinterpret_cast<HWND>(notificationHWND), WM_CLOSE, 0, 0);
 
+        // MGlobal owns every window. Move the list out first so messages sent during
+        // DestroyWindow() can no longer find the windows being deleted.
         auto toDelete = std::move(windows);
+        windows.clear();
         for(auto& entry : toDelete)
         {
             delete entry.window;
@@ -821,6 +840,10 @@ namespace MW {
 
     void MGlobal::poll() {
 
+        destroyClosedWindows();
+
+        // No lock needed to iterate: the list only changes on the main thread, and
+        // nothing below removes entries (handlers can only mark a window closed).
         for(auto& entry : windows)
         {
             entry.window->handleStateRequests();
@@ -936,15 +959,39 @@ namespace MW {
 
         return nextWinID++;
     }
-    void MGlobal::unregisterWindow(MWindowID id) {
-        std::unique_lock lock(window_lock);
+    void MGlobal::destroyClosedWindows() {
+        std::vector<MWindowImpl*> closed;
+        {
+            // Exclusive lock: waits for any MWindowView call that is still using a window,
+            // and keeps new ones from finding the windows being removed.
+            std::unique_lock lock(window_lock);
+            auto it = std::stable_partition(windows.begin(), windows.end(), [](const MWindowEntry& e) {
+                return e.window->isAlive();
+            });
+            for(auto i = it; i != windows.end(); ++i)
+            {
+                // DestroyWindow()'s WM_KILLFOCUS will find no entry and be dropped, so drop
+                // the focus here. No releases: nobody is left to receive them.
+                if(focusedWindow == i->id)
+                    onFocusLost(i->id, std::nullopt, /*sendReleases*/ false);
+                closed.push_back(i->window);
+            }
+            windows.erase(it, windows.end());
+        }
+        // Deleted outside the lock: DestroyWindow() synchronously sends messages to
+        // MWindowWndProc, which takes the shared lock. The entries are already gone,
+        // so those messages fall through to DefWindowProc.
+        for(auto* window : closed)
+            delete window;
+    }
 
-        auto it = std::find_if(windows.begin(), windows.end(),[id](const MWindowEntry& e) {
-                                                            return e.id == id;
-                                                        });
-
-        if(it != windows.end())
-            windows.erase(it);
+    MWindowImpl* MGlobal::findWindowUnlocked(MWindowID id) {
+        for(auto& entry : windows)
+        {
+            if(entry.id == id)
+                return entry.window;
+        }
+        return nullptr;
     }
 
     std::optional<MWindowID> MGlobal::idFromHWND(void* hwnd) {
@@ -976,13 +1023,44 @@ namespace MW {
     }
 
     std::optional<MWindowID> MGlobal::getFocusedID() {
-        std::shared_lock lock(window_lock);
-        for(auto[id,hw,ptr] : windows)
+        return focusedWindow; // cached by onFocusGained()/onFocusLost(), no scan or lock
+    }
+
+    void MGlobal::onFocusGained(MWindowID id) {
+        const bool appGained = !focusedWindow.has_value();
+        focusedWindow = id;
+        if(!appGained)
+            return; // handoff between our own windows: Raw Input kept caps/num current
+
+        // The only OS query in the focus design: lock toggles made while another app had
+        // focus never reached us, and no message reports the lock state on activation.
+        auto& kbs = std::get<MKeyboardState>((*getBackStatePtr())[(size_t)MW::MDeviceType::Keyboard]);
+        kbs.mods.caps = (GetKeyState(VK_CAPITAL) & 1) != 0;
+        kbs.mods.num  = (GetKeyState(VK_NUMLOCK) & 1) != 0;
+    }
+
+    void MGlobal::onFocusLost(MWindowID id, std::optional<MWindowID> gaining, bool sendReleases) {
+        auto& kbs = std::get<MKeyboardState>((*getBackStatePtr())[(size_t)MW::MDeviceType::Keyboard]);
+
+        const MMicroSec ts = getTimeNow();
+        for(size_t k = 0; k < kbs.held.size(); ++k)
         {
-            if(ptr->getBackStatePtr()->focused)
-                return id;
+            if(!kbs.held.test(k))
+                continue;
+            const MKey key = static_cast<MKey>(k);
+            kbs.mods.update(key, false);
+            if(sendReleases) // straight to `id`: push() routes by focus and would drop it
+                pushSlot(MEventSlot{ MKeyReleaseEvent{ ts, key, kbs.mods }, false, id });
         }
-        return std::nullopt;
+        kbs.held.reset();
+        // update(key,false) already cleared shift/ctrl/alt/gui for every held modifier key;
+        // clear them outright as well so no stale modifier survives. caps/num are lock
+        // state, not held keys, and are kept.
+        kbs.mods.shift = kbs.mods.ctrl = kbs.mods.alt = kbs.mods.gui = false;
+
+        // Only the current owner hands focus on, so a late WM_KILLFOCUS can't overwrite a newer owner.
+        if(focusedWindow == id)
+            focusedWindow = gaining;
     }
 
     std::optional<MMonitorID> MGlobal::monIDFromHandle(void* hMon) {
@@ -1080,48 +1158,41 @@ namespace MW {
 
     bool MGlobal::push(MEvent&& ev, void* hwnd)
     {
+        if(hwnd) {
+            auto opt = idFromHWND(hwnd);
+            if(!opt)
+                return false;
+            return pushSlot(MEventSlot{ ev, false, *opt });
+        }
+        if(!isInputEvent(ev))
+            return pushSlot(MEventSlot{ ev, true, 0 });
+
+        // Input events go to the focused window only. With no focused window they are dropped.
+        auto focused = getFocusedID();
+        if(!focused)
+            return false;
+        return pushSlot(MEventSlot{ ev, false, *focused });
+    }
+
+    bool MGlobal::pushSlot(MEventSlot&& slot)
+    {
         const std::size_t h = head;
         const std::size_t t = tail;
 
         if((h - t) >= settings.eventQueueCapacity)
             return false; // buffer is full, drop
 
-        MEventSlot slot { ev, false, 0 }; // copy, not move — coalesceEvent() below may still read ev
-        if(hwnd) {
-            auto opt = idFromHWND(hwnd);
-            if(!opt)
-                return false;
-            slot.id = *opt;
-            slot.global = false;
-        }
-        else {
-            if(shouldBeDeliveredToFocused(ev))
-            {
-                auto opt = getFocusedID();
-                if(!opt)
-                    return false;
-                slot.id = *opt;
-                slot.global = false;
-            }
-            else {
-                slot.id = 0;
-                slot.global = true;
-            }
-        }
-
-        if(shouldCoalesce(ev))
+        if(shouldCoalesce(slot.event))
         {
-            size_t index = findCoalescableEventIndex(slot, hwnd);
+            size_t index = findCoalescableEventIndex(slot);
             if(index != std::numeric_limits<size_t>::max())
             {
-                coalesceEvent(index, ev);
+                coalesceEvent(index, slot.event);
                 return true;
             }
         }
-        MEventSlot& s { buffer[h & mask] };
 
-        s = slot;
-        
+        buffer[h & mask] = std::move(slot);
         ++head;
         return true;
     }
@@ -1195,7 +1266,7 @@ namespace MW {
             [](const auto&, const auto&) { return false; }
         }, a.event, b.event);
     }
-    size_t MGlobal::findCoalescableEventIndex(const MEventSlot& ev, void* hwnd) {
+    size_t MGlobal::findCoalescableEventIndex(const MEventSlot& ev) {
         // Scans past intervening, non-matching events instead of stopping at the first one.
         // Two unrelated high-frequency streams to the same target (e.g. touchpad
         // MMouseMoveEvent samples and MCharEvent from a held key's auto-repeat) would

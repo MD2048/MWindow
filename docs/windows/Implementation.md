@@ -43,7 +43,10 @@ namespace MW {
     bool isKeyHeld(MKey key);
 
     const std::vector<MDeviceState>& getInputState(); // MUST re-query per frame !!!
-    
+
+    class MWindowView;
+
+    // Owned by MWindow (MGlobal). User code never holds one: it uses MWindowView.
     class MWindow {
     public:
         void executeHandlerChain(const MEvent& ev); // Don't call this!
@@ -62,8 +65,8 @@ namespace MW {
         [[nodiscard]] virtual bool isAlive() const = 0;
         [[nodiscard]] virtual bool isVisible() const = 0;  // false when minimized too
 
-        virtual void               setTitle(const std::string& title) = 0;
-        virtual const std::string& getTitle() const = 0;
+        virtual void        setTitle(const std::string& title) = 0;
+        virtual std::string getTitle() const = 0; // by value: the front state can be swapped at any poll()
 
         virtual void setIcon(const MIconData& icon) = 0;
         virtual void setCursor(const MCursorData& cursor) = 0;
@@ -100,10 +103,43 @@ namespace MW {
         virtual void endMouseCapture() = 0;
         [[nodiscard]] virtual bool isMouseCaptured() const = 0;
 
-        [[nodiscard]] static std::unique_ptr<MWindow> create(const MWindowDesc& desc);
+        // MAIN-THREAD ONLY. Returns an invalid view if CreateWindowExW fails.
+        [[nodiscard]] static MWindowView create(const MWindowDesc& desc);
+    };
+
+    // Non-owning view: holds only the window id. Every method mirrors the MWindow
+    // method of the same name (all const, getTitle() by value), plus:
+    class MWindowView {
+    public:
+        static constexpr MWindowID       InvalidID        = std::numeric_limits<MWindowID>::max();
+        static constexpr MEventHandlerID InvalidHandlerID = std::numeric_limits<MEventHandlerID>::max();
+
+        MWindowView() = default;                       // refers to no window
+        explicit MWindowView(MWindowID id);
+
+        MWindowID getId() const;
+        bool operator==(const MWindowView&) const;
+        bool operator!=(const MWindowView&) const;
+        explicit operator bool() const;                // isAlive()
+
+        // ... show(), close(), resize(), getSize(), startMouseCapture() and so on.
+        // On a window that is gone: setters do nothing, getters return defaults,
+        // registerEventHandler() returns InvalidHandlerID.
+    private:
+        MWindowID id = InvalidID;
     };
 }
 ```
+
+How a view call reaches the window (`src/MWindow.cpp`):
+
+```cpp
+std::shared_lock lock(global->window_lock);          // held for the whole call
+if(MWindow* w = global->findWindowUnlocked(id))
+    w->resize(sz);
+```
+
+None of the methods a view calls take `window_lock` themselves, so holding it can't deadlock.
 
 ---
 
@@ -265,7 +301,7 @@ WM_POINTERENTER       →  stylus enter hover range
 WM_POINTERLEAVE       →  stylus leave hover range
 WM_POINTERCAPTURECHANGED → touch cancel / stylus cancel
 ```
-`WM_DESTROY` is intentionally unhandled — `unregisterWindow()` always runs before `DestroyWindow()` (see "Window Lifecycle & Destruction" below), so by the time `WM_DESTROY` synchronously fires, `MWindowWndProc`'s own "unknown window" guard has already stopped it from reaching this switch at all.
+`WM_DESTROY` is intentionally unhandled — a window is always removed from `MGlobal::windows` before `DestroyWindow()` runs (see "Window Lifecycle & Destruction" below), so by the time `WM_DESTROY` synchronously fires, `MWindowWndProc`'s own "unknown window" guard has already stopped it from reaching this switch at all.
 
 ---
 
@@ -351,23 +387,44 @@ case WM_DPICHANGED:
 
 ## 8. Window Lifecycle & Destruction
 
-### close() — queues the kill request, which is consumed at the next poll()
+### Ownership — MGlobal is the only owner
+
+`MWindow::create()` allocates the `MWindowImpl`. Its constructor registers it in `MGlobal::windows`, and from then on MGlobal owns it. User code only gets an `MWindowView` (the id). Nothing else ever deletes a window, so there is no double free. If `CreateWindowExW` fails, the constructor doesn't register, and `create()` deletes the object and returns an invalid view.
+
+A window is deleted in exactly two places, and both remove the entry from the list **before** deleting:
+
+- `MGlobal::destroyClosedWindows()`, the first step of `poll()`
+- `MGlobal::~MGlobal()`, called by `shutdown()`, for windows still open
+
+### close() — a request, carried out at the next poll()
 ```cpp
 void MWindowImpl::close() {
-    alive.store(false,std::memory_order_release); // poll() checks alive
+    alive.store(false,std::memory_order_release); // isAlive() is false from now on
 }
 
-MWindowImpl::~MWindowImpl() {                     // safety net if unique_ptr goes out of scope
+void MGlobal::destroyClosedWindows() {
+    std::vector<MWindowImpl*> closed;
+    {
+        std::unique_lock lock(window_lock);       // waits for in-flight view calls
+        // move every !isAlive() entry out of `windows` into `closed`
+    }
+    for(auto* window : closed)
+        delete window;                            // outside the lock: see below
+}
+
+MWindowImpl::~MWindowImpl() {
     if(mouseCaptured) releaseMouseCaptureInternal(); // force-release before the HWND dies — see section 12
     alive.store(false,std::memory_order_release);
     if(hwnd)
-    {
-        global->unregisterWindow(id);
         DestroyWindow(hwnd);
-    }
     hwnd = nullptr;
+    // + DestroyIcon / DestroyCursor
 }
 ```
+
+The delete happens outside the lock because `DestroyWindow()` synchronously sends messages (`WM_KILLFOCUS`, `WM_DESTROY`, ...) to `MWindowWndProc`, which takes the shared lock. The entry is already gone by then, so those messages fall through to `DefWindowProc`.
+
+The list is only modified on the main thread, by `create()`, `destroyClosedWindows()` and `~MGlobal`, so `poll()` can iterate it without a lock. Handlers that call `close()` only flip the flag, so nothing removes entries while `poll()` iterates.
 
 ### WM_CLOSE — notification only, never destroy
 ```cpp
@@ -729,7 +786,7 @@ std::unique_ptr<MEventSlot[]> buffer;
 ```cpp             
 bool shouldCoalesce(const MEvent& a);                                  // std::visit - determines if the event type is coalescable
 bool canCoalesce(const MEventSlot& a, const MEventSlot& b);            // std::visit - determines if 2 events are coalescable
-size_t findCoalescableEventIndex(const MEventSlot& ev, void* hwnd);    // finds the right index for coalescing
+size_t findCoalescableEventIndex(const MEventSlot& ev);                // finds the right index for coalescing (matches on ev.id)
 void coalesceEvent(size_t index, const MEvent& ev);                    // std::visit - coalescs
 ```
 
@@ -761,14 +818,15 @@ struct MInitConfig {
     bool touchMoveCoalescing    = true;
     bool stylusMoveCoalescing   = true;
     bool gamepadCoalescing      = true;
-
-    bool ignoreUnfocusedInput   = false;   // see section 17 — Raw Input
 };
 ```
 
 ### poll()
 ```cpp
 void MW::poll() {
+    // 0. Destroy windows closed since the last poll() — see section 8
+    destroyClosedWindows();
+
     // 1. Consume state request from previous frame
     for(auto& entry : windows)
     {
@@ -966,18 +1024,25 @@ MGamepadState& gpst = std::get<MGamepadState>(inputVec[static_cast<size_t(MDevic
 Raw Input goes to the **notification window** via `RIDEV_INPUTSINK`.
 
 ### Background input
-`RIDEV_INPUTSINK` means the notification window receives `WM_INPUT` even when no window in the app is focused — that's the default (global input tracking, `isKeyHeld()`/`getInputState()` stay live regardless of focus). Registering without `RIDEV_INPUTSINK` isn't a workable alternative here: the notification window is never itself shown/focused, so it would simply stop receiving anything.
+`RIDEV_INPUTSINK` means the notification window receives `WM_INPUT` even when no window in the app is focused. Registering without it isn't a workable alternative: the notification window is never itself shown or focused, so it would stop receiving anything. Mouse packets are always processed, so mouse state stays live. Keyboard packets are gated on focus.
 
-Instead, `MInitConfig::ignoreUnfocusedInput` (default `false`) filters at the top of the `WM_INPUT` case:
-```cpp
-case WM_INPUT:
-{
-    if(global->settings.ignoreUnfocusedInput && !global->getFocusedID().has_value())
-        return 0;
-    ...
-}
-```
-The OS still delivers the message either way — this just skips updating state/pushing events when nothing owns focus. Cheap, and keeps the two-WndProc separation (section 6) intact rather than moving `WM_INPUT` handling into per-window `MWindowWndProc`.
+### Keyboard focus gate
+Keyboard state exists only while one of our windows has keyboard focus, so keystrokes typed into other apps are never recorded. The only signal is `WM_SETFOCUS` / `WM_KILLFOCUS`. `WM_ACTIVATEAPP` isn't used: it doesn't fire on switches between our own windows, and it is broadcast to every top-level window. Losing the foreground always sends `WM_KILLFOCUS` first.
+
+- **`MGlobal::focusedWindow`** (`std::optional<MWindowID>`, main thread only) caches which window has focus. `nullopt` means none of ours does. It is the keyboard gate, the event target used by `push()`, and the value `getFocusedID()` returns.
+- **The gate:** the `RIM_TYPEKEYBOARD` case `break`s, so `DefWindowProcW` still runs, when `focusedWindow` is unset or `GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUTSINK`. The `RIM_INPUTSINK` check is a per-packet backup. The `focusedWindow` check also drops packets that were queued before a focus loss but processed after it.
+- **`onFocusLost(id, gaining)`**, called from `WM_KILLFOCUS`:
+  1. Pushes an `MKeyReleaseEvent` to `id` for every held key, with `mods` updated after each one. It uses `pushSlot()`, because `push()` routes by focus.
+  2. Clears `held` and shift, ctrl, alt and gui, and keeps caps and num.
+  3. If `focusedWindow` is still `id`, sets it to `gaining`. `gaining` is `idFromHWND(wParam)`: another of our windows for a handoff, otherwise `nullopt`.
+
+  It runs before `MFocusChangeEvent{false}` is pushed, so the window sees its releases first. Every focus loss forgets, including a handoff between our windows.
+- **`onFocusGained(id)`**, called from `WM_SETFOCUS`: sets `focusedWindow`. If it was `nullopt`, the app as a whole just gained focus, so it reads Caps Lock and Num Lock with `GetKeyState`. These are the only OS queries in this design. No message reports lock state on activation, and toggles made in other apps never reach us. A handoff doesn't query, because Raw Input kept the state current. Keys already held at focus gain are not seeded: their later release is ignored by the `held` guard in `WM_INPUT`.
+- **Two places that bypass the WndProc:**
+  - **Creation:** `CreateWindowExW` sends `WM_SETFOCUS` before the window is registered, so the constructor calls `onFocusGained` itself when `GetFocus() == hwnd`. For the first window this also sets the startup lock state.
+  - **Destruction:** `DestroyWindow()`'s `WM_KILLFOCUS` arrives after the entry is gone, so `destroyClosedWindows()` calls `onFocusLost(id, nullopt, /*sendReleases*/ false)` for the focused window it removes. `~MGlobal` doesn't bother, because the state dies with it.
+
+The resulting *events* go only to the focused window. For events where `isInputEvent()` is true and no `hwnd` was given, `push()` takes the focused window from `getFocusedID()` (the cached `focusedWindow`) and hands one slot to `pushSlot()`, which applies the capacity check and coalescing and then writes it. With no focused window the event is dropped. There is deliberately no opt-in for delivery to unfocused windows: it would let an app receive keystrokes typed into other applications.
 
 ### Discard rule
 ```cpp

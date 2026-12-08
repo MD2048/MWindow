@@ -1,6 +1,7 @@
 #include "MWindow/MWindow.h"
 
 #include <cassert>
+#include <shared_mutex>
 
 #ifdef MPLATFORM_WINDOWS
     #include "windows/MWindowImpl.h"
@@ -17,9 +18,10 @@ namespace MW {
 
     void init(const MInitConfig& config) { ptr = MGlobal::init(config); }
 
-    void shutdown() { 
-        assert(ptr && "MWindow::shutdown(): Initialize MWindow before calling this function!"); 
+    void shutdown() {
+        assert(ptr && "MWindow::shutdown(): Initialize MWindow before calling this function!");
         MGlobal::shutdown();
+        ptr = nullptr; // views used after shutdown() see "no window" instead of a freed MGlobal
     }
 
     void poll() { 
@@ -86,10 +88,90 @@ namespace MW {
         return *(ptr->getFrontStatePtr()); 
     }
 
-    [[nodiscard]] std::unique_ptr<MWindow> MWindow::create(const MWindowDesc& desc) {
-        assert(ptr && "MWindow::create(): Initialize MWindow before calling this function!"); 
-        return std::make_unique<MWindowImpl>(desc);
+    [[nodiscard]] MWindowView MWindow::create(const MWindowDesc& desc) {
+        assert(ptr && "MWindow::create(): Initialize MWindow before calling this function!");
+        // On success the constructor registers the window with MGlobal, which owns it from then on.
+        auto* window = new MWindowImpl(desc);
+        if(!window->isAlive()) // OS window creation failed; never registered, so it's still ours
+        {
+            delete window;
+            return MWindowView{};
+        }
+        return MWindowView{window->getId()};
     }
+
+    // MWindowView: every call looks the window up under the window list's shared lock
+    // and keeps the lock for the duration of the call. MGlobal only frees a window after
+    // removing it from the list under the exclusive lock, so the window cannot be freed
+    // while a view call is using it.
+
+    namespace {
+        template<class F>
+        void withWindow(MWindowID id, F&& f) {
+            if(!ptr) return;
+            std::shared_lock lock(ptr->window_lock);
+            if(MWindow* w = ptr->findWindowUnlocked(id))
+                f(*w);
+        }
+
+        template<class R, class F>
+        R withWindowOr(MWindowID id, R fallback, F&& f) {
+            if(!ptr) return fallback;
+            std::shared_lock lock(ptr->window_lock);
+            if(MWindow* w = ptr->findWindowUnlocked(id))
+                return f(*w);
+            return fallback;
+        }
+    }
+
+    MEventHandlerID MWindowView::registerEventHandler(MEventHandler ha) const {
+        return withWindowOr(id, InvalidHandlerID, [&](MWindow& w) { return w.registerEventHandler(std::move(ha)); });
+    }
+    void MWindowView::unregisterEventHandler(MEventHandlerID handlerId) const {
+        withWindow(id, [&](MWindow& w) { w.unregisterEventHandler(handlerId); });
+    }
+
+    void MWindowView::show()  const { withWindow(id, [](MWindow& w) { w.show(); }); }
+    void MWindowView::hide()  const { withWindow(id, [](MWindow& w) { w.hide(); }); }
+    void MWindowView::close() const { withWindow(id, [](MWindow& w) { w.close(); }); }
+
+    bool MWindowView::isAlive()   const { return withWindowOr(id, false, [](MWindow& w) { return w.isAlive(); }); }
+    bool MWindowView::isVisible() const { return withWindowOr(id, false, [](MWindow& w) { return w.isVisible(); }); }
+
+    void MWindowView::setTitle(const std::string& title) const { withWindow(id, [&](MWindow& w) { w.setTitle(title); }); }
+    std::string MWindowView::getTitle() const { return withWindowOr(id, std::string{}, [](MWindow& w) { return w.getTitle(); }); }
+
+    void MWindowView::setIcon(const MIconData& icon) const       { withWindow(id, [&](MWindow& w) { w.setIcon(icon); }); }
+    void MWindowView::setCursor(const MCursorData& cursor) const { withWindow(id, [&](MWindow& w) { w.setCursor(cursor); }); }
+
+    void MWindowView::setTextInputEnabled(bool enabled) const { withWindow(id, [=](MWindow& w) { w.setTextInputEnabled(enabled); }); }
+    bool MWindowView::isTextInputEnabled() const { return withWindowOr(id, false, [](MWindow& w) { return w.isTextInputEnabled(); }); }
+
+
+    void  MWindowView::resize(MSize sz) const { withWindow(id, [=](MWindow& w) { w.resize(sz); }); }
+    MSize MWindowView::getSize() const { return withWindowOr(id, MSize{}, [](MWindow& w) { return w.getSize(); }); }
+
+    void   MWindowView::setTopLeftCorner(MPoint p) const { withWindow(id, [=](MWindow& w) { w.setTopLeftCorner(p); }); }
+    MPoint MWindowView::getTopLeftCorner() const { return withWindowOr(id, MPoint{}, [](MWindow& w) { return w.getTopLeftCorner(); }); }
+
+    MRect MWindowView::getRect() const { return withWindowOr(id, MRect{}, [](MWindow& w) { return w.getRect(); }); }
+
+    void        MWindowView::setWindowMode(MWindowMode mode) const { withWindow(id, [=](MWindow& w) { w.setWindowMode(mode); }); }
+    MWindowMode MWindowView::getWindowMode() const { return withWindowOr(id, MWindowMode::Windowed, [](MWindow& w) { return w.getWindowMode(); }); }
+
+    MMonitorID MWindowView::getCurrentMonitorID() const { return withWindowOr(id, MMonitorID{}, [](MWindow& w) { return w.getCurrentMonitorID(); }); }
+
+    float MWindowView::getDpiScale() const { return withWindowOr(id, 1.0f, [](MWindow& w) { return w.getDpiScale(); }); }
+
+    MSize MWindowView::getPhysicalSize() const { return withWindowOr(id, MSize{}, [](MWindow& w) { return w.getPhysicalSize(); }); }
+
+    MNativeWindow MWindowView::getNativeWindow() const { return withWindowOr(id, MNativeWindow{}, [](MWindow& w) { return w.getNativeWindow(); }); }
+
+    bool MWindowView::startMouseCapture(bool hideCursor) const {
+        return withWindowOr(id, false, [=](MWindow& w) { return w.startMouseCapture(hideCursor); });
+    }
+    void MWindowView::endMouseCapture() const { withWindow(id, [](MWindow& w) { w.endMouseCapture(); }); }
+    bool MWindowView::isMouseCaptured() const { return withWindowOr(id, false, [](MWindow& w) { return w.isMouseCaptured(); }); }
 
     MWindow::MWindow()
     : nextID{0}

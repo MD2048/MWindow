@@ -75,7 +75,7 @@ namespace {
         return cursor;
     }
 
-    void printWindowApi(MWindow& window)
+    void printWindowApi(MWindowView window)
     {
         std::cout << "window id: " << window.getId() << '\n';
         std::cout << "alive: " << window.isAlive() << '\n';
@@ -152,24 +152,25 @@ int main()
     }
     desc.monitor = 0;
 
-    auto window = MWindow::create(desc);
+    MWindowView window = MWindow::create(desc);
     if (!window) {
         std::cerr << "Failed to create window" << std::endl;
         shutdown();
         return 1;
     }
 
-    window->registerEventHandler([mw = window.get()](const MEvent& ev) {
+    // The view is just an id, so capturing it by value is safe even after the window is gone.
+    window.registerEventHandler([window](const MEvent& ev) {
         std::cout << "Window event: " << ev << '\n';
         if(std::holds_alternative<MCloseRequestEvent>(ev))
-            mw->close();
+            window.close();
         if (auto* kp = std::get_if<MKeyPressEvent>(&ev)) {
             if (kp->key == MKey::C) {
-                if (mw->isMouseCaptured()) {
-                    mw->endMouseCapture();
+                if (window.isMouseCaptured()) {
+                    window.endMouseCapture();
                     std::cout << "endMouseCapture() called\n";
                 } else {
-                    bool ok = mw->startMouseCapture(true);
+                    bool ok = window.startMouseCapture(true);
                     std::cout << "startMouseCapture() -> " << (ok ? "true" : "false") << '\n';
                 }
             }
@@ -177,43 +178,48 @@ int main()
             // including held/repeating ones) should produce no "MCharEvent" prints below,
             // while MKeyPressEvent/MKeyReleaseEvent keep arriving regardless.
             if (kp->key == MKey::T) {
-                bool enabled = !mw->isTextInputEnabled();
-                mw->setTextInputEnabled(enabled);
+                bool enabled = !window.isTextInputEnabled();
+                window.setTextInputEnabled(enabled);
                 std::cout << "setTextInputEnabled(" << (enabled ? "true" : "false") << ")\n";
             }
         }
         return MEventResult::Consumed;
     });
 
-    printWindowApi(*window);
+    printWindowApi(window);
 
     const MIconData greenIcon = makeSolidIcon(32, 0, 255, 0);
     const MIconData checkerIcon = makeCheckerIcon(32, 255, 0, 0, 0, 0, 255);
     const MCursorData magentaCrosshair = makeCrosshairCursor(32, 255, 0, 255);
 
-    for (int i = 0; window->isAlive(); ++i) {
+    for (int i = 0; window.isAlive(); ++i) {
         poll();
 
         if (i == 20) {
-            window->setIcon(greenIcon);
+            window.setIcon(greenIcon);
         }
         if (i >= 30 && i < 80) {
-            window->setIcon((i % 2 == 0) ? greenIcon : checkerIcon);
+            window.setIcon((i % 2 == 0) ? greenIcon : checkerIcon);
         }
         if (i == 90) {
-            window->setCursor(magentaCrosshair); // runtime setCursor(): should update live while hovering
+            window.setCursor(magentaCrosshair); // runtime setCursor(): should update live while hovering
         }
         if (i % 20 == 0) {
             std::cout << "cursor pos: " << getCursorPos()
-                      << " captured: " << window->isMouseCaptured() << '\n';
+                      << " captured: " << window.isMouseCaptured() << '\n';
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    window->close();
-
+    // The window was closed inside poll(), so it hasn't been destroyed yet: shutdown()
+    // destroys it. This is the order that used to double-delete.
     unregisterGlobalEventHandler(globalHandler);
     shutdown();
+
+    // Stale views are safe: calls do nothing, getters return defaults.
+    window.setTitle("ignored");
+    std::cout << "after shutdown - alive: " << window.isAlive()
+              << " title: \"" << window.getTitle() << "\"\n";
     return 0;
 }

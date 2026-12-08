@@ -46,7 +46,7 @@ namespace MW {
         struct MWindowEntry {
             MWindowID    id;
             void*        hwnd;
-            MWindowImpl* window;
+            MWindowImpl* window; // owned: deleted by destroyClosedWindows() or ~MGlobal
         };
 
         struct MEventSlot {
@@ -122,7 +122,7 @@ namespace MW {
         void executeGlobalHandlerChain(const MEvent& ev);
         bool canCoalesce(const MEventSlot& a, const MEventSlot& b);
         bool shouldCoalesce(const MEvent& a);
-        size_t findCoalescableEventIndex(const MEventSlot& ev, void* hwnd);
+        size_t findCoalescableEventIndex(const MEventSlot& ev);
         void coalesceEvent(size_t index, const MEvent& ev);
 
         static MGlobal* init(const MInitConfig& config = {});
@@ -139,6 +139,7 @@ namespace MW {
         // Event queue
         void poll();
         bool push(MEvent&& ev, void* hwnd);
+        bool pushSlot(MEventSlot&& slot);
 
         // Clock
         static constexpr uint64_t microSecConstant { 1000000 };
@@ -156,13 +157,27 @@ namespace MW {
         MEventHandlerID registerGlobalEventHandler(MEventHandler ha);
         void unregisterGlobalEventHandler(MEventHandlerID id);
 
+        // Takes ownership of ptr. Windows leave the list only through destroyClosedWindows()
+        // or ~MGlobal, which remove the entry before deleting the window.
         MWindowID registerWindow(void* hwnd, MWindowImpl* ptr);
-        void unregisterWindow(MWindowID id);
+        void destroyClosedWindows(); // main thread only, called at the start of poll()
+
+        MWindowImpl* findWindowUnlocked(MWindowID id); // caller must hold window_lock
 
         std::optional<MWindowID> idFromHWND(void* hwnd);
         std::optional<MWindowImpl*> ptrFromHWND(void* hwnd);
         std::optional<MWindowImpl*> ptrFromID(MWindowID id);
         std::optional<MWindowID> getFocusedID();
+
+        // Keyboard focus. nullopt = no MWindow window has keyboard focus (the app isn't
+        // focused). Main thread only: written by the focus handlers, read by WM_INPUT and push().
+        std::optional<MWindowID> focusedWindow;
+        // Sets focusedWindow. Reads Caps/Num Lock from the OS only when the app itself gains
+        // focus (focusedWindow was nullopt): lock toggles made in other apps are never seen.
+        void onFocusGained(MWindowID id);
+        // Pushes a release for every held key to `id` (unless sendReleases is false), clears
+        // the keyboard state and hands focusedWindow to `gaining` (nullopt = app lost focus).
+        void onFocusLost(MWindowID id, std::optional<MWindowID> gaining, bool sendReleases = true);
 
         std::optional<MMonitorID> monIDFromHandle(void* hMon);
         std::optional<MMonitor> monitorFromHandle(void* hMon);
@@ -187,7 +202,7 @@ namespace MW {
         // GameInput state and device-change queue
         std::vector<MGameInputEntry> gamepadsGI;
         IGameInput* gameInput = nullptr;
-        GameInputCallbackToken deviceToken;
+        GameInputCallbackToken deviceToken = 0;
         std::optional<MGamepadSlot> toGamepadID(const APP_LOCAL_DEVICE_ID& appId);
         static constexpr size_t DEVICE_CHANGE_BUFFER_CAPACITY{16};
         std::unique_ptr<MGameInputEntry[]> devChangeBuffer;

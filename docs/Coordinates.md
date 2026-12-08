@@ -47,8 +47,8 @@ struct MMonitorChangeEvent { MMonitorID old_mon; MMonitorID new_mon; };
 If the the monitors `.dpiScale` isn't the same resize your swapchain to the new physical size:
 
 ```cpp
-uint32_t newWidthPx  = window->getPhysicalSize().width;
-uint32_t newHeightPx = window->getPhysicalSize().height;
+uint32_t newWidthPx  = window.getPhysicalSize().width;
+uint32_t newHeightPx = window.getPhysicalSize().height;
 // recreate or resize swapchain
 ```
 

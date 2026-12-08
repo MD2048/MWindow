@@ -29,19 +29,35 @@ Windows, like most other things, are stored in a flat `std::vector`. Linear sear
 
 ## Lifetime
 
-`MW::MWindow::create()` returns a `std::unique_ptr<MW::MWindow>`. The user owns the lifetime. MWindow never destroys a window behind your back.
+`MGlobal` owns every window. `MW::MWindow::create()` (main thread only) returns an `MW::MWindowView`: a non-owning view that holds nothing but the window's id. Copy it, store it, capture it in handlers or hand it to other threads.
 
-`close()` does not immediately destroy the window. It pushes an `MCloseRequestEvent` and marks the window for cleanup at the end of the current frame. This lets functions succeed until the end of the frame.
+Every view call looks the window up first. Once the window is gone, calls do nothing and getters return default values. Ids are never reused, so an old view can never reach a newer window. A default-constructed view, or the one returned when creation fails, refers to no window.
+
+`close()` is a request. It marks the window closed, so `isAlive()` returns false straight away, and the next `MW::poll()` destroys it. `MW::shutdown()` destroys any window still open.
+
+`close()` does not push an event. `MCloseRequestEvent` comes from the OS (the user clicked the close button or pressed Alt+F4), and it's up to your handler whether to call `close()`.
+
+```cpp
+MW::MWindowView window = MW::MWindow::create(desc);
+// ...
+window.close();   // isAlive() is false from now on
+MW::poll();       // the window is destroyed here
+window.getSize(); // safe: returns {0, 0}
+```
+
+**Why it's safe across threads:** each view call holds the window list's shared lock for the whole call. `poll()` takes the exclusive lock to remove closed windows from the list, then destroys them, so a window is never destroyed while a call is using it.
 
 ## Poll Loop
 
 `MW::poll()` does the following each frame:
 
-1. Clean up windows that were closed this frame
+1. Destroy windows that were closed since the last `poll()`
 2. Execute queued window state commands (resize, mode change, etc.)
 3. Drain the OS message queue (platform-specific)
 4. Poll gamepad state
 5. Drain the MWindow event ring buffer — walk each event through its handler chain
+
+A window closed by a handler in step 5 is destroyed in step 1 of the next `poll()`.
 
 ## Game Loop
 
@@ -62,8 +78,8 @@ Any thread can request window state changes. These are not applied immediately �
 
 ```cpp
 // Safe to call from any thread
-window->resize({ 1920, 1080 });
-window->setWindowMode(MW::MWindowMode::Fullscreen);
+window.resize({ 1920, 1080 });
+window.setWindowMode(MW::MWindowMode::Fullscreen);
 // Applied at the end of the next MW::poll() call
 ```
 **WindowWndProc** — attached to every real window. Handles per-window messages: resize, move, focus, touch, stylus, DPI change, close.

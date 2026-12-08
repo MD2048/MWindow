@@ -39,3 +39,10 @@
 
 # debug information files
 *.dwo
+
+# Claude Code
+CLAUDE.md
+
+# Build and install output
+out/
+share/

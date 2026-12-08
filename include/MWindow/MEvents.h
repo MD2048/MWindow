@@ -107,7 +107,7 @@ namespace MW {
         // Drop - cut from 1. version
     >;
 
-    inline bool shouldBeDeliveredToFocused(const MEvent& ev)
+    inline bool isInputEvent(const MEvent& ev)
     {
         return std::visit(MOverloaded {
             [](const MKeyPressEvent& ev) { return true; },

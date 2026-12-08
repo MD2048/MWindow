@@ -5,6 +5,7 @@ MWindow is a thin, cross-platform C++17 window abstraction library for multi-thr
 ## Features
 
 - Unified window API across desktop and mobile platforms
+- Windows are owned by MWindow and used through `MWindowView`, a copyable non-owning view that stays safe to call after the window is gone
 - Type-safe event system via `std::variant`
 - Propagating event handler chains with explicit consume/continue control
 - Logical coordinate system — DPI handling done internally
@@ -60,25 +61,27 @@ int main() {
     desc.rect  = {0,0,1280,720};
     desc.centered = true;
 
-    auto window = MW::MWindow::create(desc);
-    window->show();
+    MW::MWindowView window = MW::MWindow::create(desc);
+    window.show();
 
-    window->registerEventHandler([](const MW::MEvent& e) {
-        if (std::holds_alternative<MW::MCloseRequestEvent>(e))
-            // handle close — destroy window or show save dialog
+    window.registerEventHandler([window](const MW::MEvent& e) {
+        if (std::holds_alternative<MW::MCloseRequestEvent>(e)) {
+            // or show a save dialog first
+            window.close(); // the window is destroyed by the next MW::poll()
             return MW::MEventResult::Consumed;
+        }
         return MW::MEventResult::Continue;
     });
 
-    while (window->isAlive()) {
+    while (window.isAlive()) {
         MW::poll();
 
-        if (window->isVisible()) {
-            // render using window->getNativeWindow()
+        if (window.isVisible()) {
+            // render using window.getNativeWindow()
         }
     }
 
-    MW::shutdown();
+    MW::shutdown(); // destroys any window still open
 }
 ```
 

@@ -55,7 +55,7 @@ using MEvent = std::variant<
 Use `std::get_if` or `std::visit` to handle events:
 
 ```cpp
-window->registerEventHandler([](const MW::MEvent& e) {
+window.registerEventHandler([](const MW::MEvent& e) {
     if (auto* key = std::get_if<MW::MKeyPressEvent>(&e)) {
         if (key->key == MW::MKey::Escape)
             return MW::MEventResult::Consumed;
@@ -72,8 +72,22 @@ Each window holds an ordered list of event handlers. `MW::poll()` walks each eve
 using MEventHandler   = std::function<MEventResult(const MEvent&)>;
 using MEventHandlerID = uint64_t;
 
-MEventHandlerID id = window->registerEventHandler(handler);
-window->unregisterEventHandler(id);
+MEventHandlerID id = window.registerEventHandler(handler);
+window.unregisterEventHandler(id);
+```
+
+`registerEventHandler()` returns `MWindowView::InvalidHandlerID` if the window is already gone. A window's handlers are destroyed with it.
+
+A handler can capture the view by value. It's only an id, so the capture can't dangle:
+
+```cpp
+window.registerEventHandler([window](const MW::MEvent& e) {
+    if (std::holds_alternative<MW::MCloseRequestEvent>(e)) {
+        window.close();
+        return MW::MEventResult::Consumed;
+    }
+    return MW::MEventResult::Continue;
+});
 ```
 
 Handlers are checked in reverse registration order. The last registered handler has the highest priority. Register your UI layer after your game layer so the UI can consume input events the game should not see.
@@ -91,7 +105,7 @@ MW::unregisterGlobalEventHandler(id);
 
 | Event | Fields | Notes |
 |---|---|---|
-| `MCloseRequestEvent` | empty | OS or user requested close. App controls destruction. |
+| `MCloseRequestEvent` | empty | OS or user requested close. Nothing is destroyed unless the app calls `window.close()`. |
 | `MResizeEvent` | `MSize new_size` | Logical pixels |
 | `MMoveEvent` | `MPoint new_pos` | Logical, virtual desktop space |
 | `MFocusChangeEvent` | `bool focused` | Pushed on creation too, if the window gets initial focus |

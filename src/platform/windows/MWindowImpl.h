@@ -87,7 +87,7 @@ namespace MW {
 
         // Properties (all logical)
         void setTitle(const std::string& title) override;
-        const std::string& getTitle() const override;
+        std::string getTitle() const override;
 
         void setIcon(const MIconData& icon) override;
         void setCursor(const MCursorData& cursor) override;
@@ -95,6 +95,7 @@ namespace MW {
 
         void setTextInputEnabled(bool enabled) override;
         [[nodiscard]] bool isTextInputEnabled() const override;
+
 
         bool startMouseCapture(bool hideCursor) override;
         void endMouseCapture() override;

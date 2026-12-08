@@ -9,13 +9,16 @@ bool held = MW::isKeyHeld(MW::MKey::Space);
 MMods mods = MW::getMods();
 ```
 
-By default, keyboard and mouse state keep tracking even while none of your windows are focused (e.g. alt-tabbed away). Opt into focus-gating instead:
+Keyboard state exists only while one of your windows has keyboard focus. Keys typed into other applications are never recorded.
 
-```cpp
-MInitConfig config;
-config.ignoreUnfocusedInput = true;
-MW::init(config);
-```
+- **Focus loss:** the window that loses focus gets an `MKeyReleaseEvent` for every key still held, before its `MFocusChangeEvent{false}`. Then all keys and modifiers are cleared. This also happens when focus moves between two of your own windows: the new window starts with every key up.
+- **Focus gain:** keys that are already down count as up until they are pressed again. For example, Alt from Alt+Tab doesn't stick.
+- **While no window has focus:** `isKeyHeld()` returns `false` and `getMods()` reports no shift, ctrl, alt or gui.
+- **Caps Lock and Num Lock:** read from the OS when your app gains focus, then tracked from key presses.
+
+Mouse state keeps tracking even while none of your windows are focused.
+
+Input events (`MKeyPressEvent`/`MKeyReleaseEvent`, raw mouse events, gamepad stick/trigger events) go only to the focused window. If none of your windows is focused, they are dropped. There is no way to receive input events in an unfocused window.
 
 ### MKey
 
@@ -49,8 +52,8 @@ struct MCharEvent {
 Text input can be turned off per window — useful for a game that doesn't want the overhead (or IME composition popups) of text tracking during real-time gameplay. `MKeyPressEvent`/`MKeyReleaseEvent` (and all mouse/gamepad input) are unaffected — only `MCharEvent` is gated:
 
 ```cpp
-window->setTextInputEnabled(false);   // async, like setTitle() — takes effect next poll()
-bool enabled = window->isTextInputEnabled();
+window.setTextInputEnabled(false);   // async, like setTitle() — takes effect next poll()
+bool enabled = window.isTextInputEnabled();
 ```
 
 This also discards IME-composed text: by the time an IME composition commits, Windows synthesizes a normal `WM_CHAR` for it with no marker distinguishing it from a physically-typed character, so the same check that gates regular typing catches IME input too — no separate IME handling exists or is needed. Also settable at creation via `MWindowDesc::textInputEnabled` (default `true`).
@@ -63,7 +66,7 @@ MPoint pos = MW::getCursorPos(); // logical, sampled once per poll()
 
 Cursor position is sampled once at the start of each `poll()` call. All events in a frame share this position.
 
-While a window has mouse capture active (`window->startMouseCapture()`), `getCursorPos()` freezes at the position it had the instant capture began, regardless of physical mouse movement — `MMouseMoveEvent` deltas keep flowing normally. See [Threading](Threading.md#exception-mouse-capture--main-thread-only).
+While a window has mouse capture active (`window.startMouseCapture()`), `getCursorPos()` freezes at the position it had the instant capture began, regardless of physical mouse movement — `MMouseMoveEvent` deltas keep flowing normally. See [Threading](Threading.md#exception-mouse-capture--main-thread-only).
 
 ```cpp
 enum class MMouseButton { Left, Middle, Right, X1, X2 };

@@ -43,7 +43,6 @@ namespace MW
         bool touchMoveCoalescing    = true;
         bool stylusMoveCoalescing   = true;
         bool gamepadCoalescing      = true;
-        bool ignoreUnfocusedInput  = false;
     };
 
     struct MEventHandlerEntry {
