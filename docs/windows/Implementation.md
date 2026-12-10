@@ -74,7 +74,8 @@ namespace MW {
         virtual void setTextInputEnabled(bool enabled) = 0;
         [[nodiscard]] virtual bool isTextInputEnabled() const = 0;
 
-        // Every coordinate in logical desktop space
+        // Every coordinate in logical desktop space. Size and position refer to the
+        // draw area (client area). getFullBounds() is the whole window.
 
         virtual void     resize(MSize sz) = 0;
         virtual MSize getSize()  const = 0;
@@ -83,6 +84,11 @@ namespace MW {
         virtual MPoint getTopLeftCorner() const = 0;
 
         virtual MRect getRect() const = 0;
+        virtual MRect getFullBounds() const = 0;
+
+        virtual void        setPointerCoordSpace(MCoordSpace space) = 0;
+        virtual MCoordSpace getPointerCoordSpace() const = 0;
+        virtual MPoint      getCursorPos() const = 0;
 
         virtual void        setWindowMode(MWindowMode mode) = 0;
         virtual MWindowMode getWindowMode() const = 0;
@@ -283,10 +289,10 @@ The shared `MWindow` class is registered with `CS_OWNDC` and no background brush
 
 ```
 WM_CLOSE              →  push MCloseRequestEvent only, do NOT DestroyWindow
-WM_SIZE               →  update physicalSize, logicalSize, visible flag; re-clip if capturing
-WM_MOVE               →  update topLeft; re-clip if capturing
-WM_WINDOWPOSCHANGED   →  update monitorId; always call DefWindowProc
-WM_DPICHANGED         →  update dpiScale, SetWindowPos with suggested rect
+WM_SIZE               →  update draw area size, visible flag; re-clip if capturing
+WM_MOVE               →  update draw area origin (lParam); re-clip if capturing
+WM_WINDOWPOSCHANGED   →  update frameRect from WINDOWPOS; always call DefWindowProc
+WM_DPICHANGED         →  SetWindowPos with suggested rect, or with the requested rect if we caused it
 WM_SETFOCUS           →  push MFocusChangeEvent{true}
 WM_KILLFOCUS          →  push MFocusChangeEvent{false}; force-release mouse capture
 WM_SHOWWINDOW         →  update visible state
@@ -315,8 +321,9 @@ WM_POINTERCAPTURECHANGED → touch cancel / stylus cancel
 struct MWindowState {
     bool focused = false;
     DWORD windowStyle = 0;      // saved before entering fullscreen
-    RECT currentRect{};         // avoids comparing floats
-    RECT preFullscreenRect{};   // not adjusted for physical DPI
+    RECT currentRect{};         // draw area, physical screen px; avoids comparing floats
+    RECT frameRect{};           // whole window (GetWindowRect equivalent), physical
+    RECT preFullscreenRect{};   // draw area, not adjusted for physical DPI
                                 // exstyle is always WS_EX_APPWINDOW
     MWindowDesc desc{};
 
@@ -340,8 +347,30 @@ struct MWindowDesc {
     std::optional<MCursorData> cursor;   // nullopt = OS default cursor — see section 11
 
     bool textInputEnabled = true;   // if false, WM_CHAR (and IME-committed text) is discarded
+
+    MCoordSpace pointerCoordSpace = MCoordSpace::Local;  // see "Draw area geometry" below
 };
 ```
+
+### Draw area geometry
+
+Public position and size always mean the draw area (client area). Three physical-pixel rects are cached, all fed by messages:
+
+| Rect | Where | Written by | Used for |
+|---|---|---|---|
+| `currentRect` | `MWindowState` (double-buffered) | `WM_MOVE` lParam (client origin), `WM_SIZE`, setters | `getRect()`, `getPhysicalSize()`, `window.getCursorPos()` |
+| `frameRect` | `MWindowState` (double-buffered) | `WM_WINDOWPOSCHANGED` (`WINDOWPOS`) | `getFullBounds()` |
+| `liveClientRect` | `MWindowImpl`, main thread only | creation, `WM_MOVE`, `WM_SIZE` | event position conversion, capture clip |
+
+`liveClientRect` exists because `currentRect` in the back buffer already holds a pending `resize()` / `setTopLeftCorner()` target before the OS has applied it.
+
+Setters take draw area values. Wherever `SetWindowPos` needs a window position, `clientToFrame()` (`AdjustWindowRectExForDpi` on the whole rect, pure computation) converts first. The cached `windowStyle` always contains `WS_CAPTION`, because Windows forces a caption onto overlapped windows even with `decorated = false`; without it the conversion would be wrong.
+
+`resize()`, `setTopLeftCorner()` and leaving fullscreen go through `placeWindow()`. A request that lands on a monitor with another DPI is already sized for that monitor, but `SetWindowPos` still sends `WM_DPICHANGED` from inside the call, and its suggested rect would scale the size a second time. While `placeWindow()` runs, the handler keeps the requested draw area and only recomputes title bar and borders for the new DPI. `placeWindow()` itself computes them from `windowDpi`, the DPI Windows currently uses for the window (cached from `WM_DPICHANGED`), which near a monitor edge is not always the destination's. A resize and a move queued in the same frame are applied by one call. The handler does this once per call, so a window straddling two monitors can't loop. OS-driven moves (dragging, Win+Shift+arrow) still use the suggested rect.
+
+`handleStateRequests()` leaves `state_change` set so that `syncState()` also publishes OS changes recorded between two `poll()` calls.
+
+Pointer events: `MGlobal` caches the physical cursor (`cursorPhys`) next to the logical one. `MWindowImpl::toEventSpace()` returns the desktop position for `MCoordSpace::Global`, else `(physical - liveClientRect origin) / window DPI scale`. Cached device state stays in desktop space.
 
 WndProc update examples:
 ```cpp
@@ -370,13 +399,17 @@ case WM_SIZE: {
 }
 case WM_DPICHANGED:
 {
-    float dpiScale = (float)LOWORD(wParam) / 96.0f;
-    const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+    const UINT dpi = LOWORD(wParam);
+    RECT target = *reinterpret_cast<const RECT*>(lParam); // Windows' suggestion
+
+    mw->setWindowDpi(dpi);
+    if(auto client = mw->takePlacement()) // sent from inside our own SetWindowPos
+        target = clientToFrame(*client, state->windowStyle, dpi);
 
     SetWindowPos(hwnd, nullptr, 
-        suggested->left, suggested->top,
-        suggested->right - suggested->left,
-        suggested->bottom - suggested->top,
+        target.left, target.top,
+        target.right - target.left,
+        target.bottom - target.top,
         SWP_NOZORDER | SWP_NOACTIVATE
     );
     return 1;
@@ -612,13 +645,11 @@ bool MWindowImpl::startMouseCapture(bool hideCursor) {
 
     POINT p{};
     if(!GetCursorPos(&p)) return false;
-    RECT client{}; GetClientRect(hwnd, &client);
-    POINT local = p; ScreenToClient(hwnd, &local);
-    if(!PtInRect(&client, local)) return false;               // cursor-inside-client-area precondition
+    if(!PtInRect(&liveClientRect, p)) return false;           // cursor-inside-client-area precondition
     ...
 }
 ```
-`focused` is read via `getFrontStatePtr()` (the last-synced/confirmed copy), not the back buffer being mutated mid-frame by `WM_SETFOCUS`/`WM_KILLFOCUS`. There's no existing "cursor inside window" flag reliable enough for a point-in-time synchronous check (`mouseTracking`, even as per-window state — see section 20, is enter/leave bookkeeping driven by message arrival, not something safe to sample synchronously at an arbitrary call time) — a direct `GetCursorPos` + `ScreenToClient` + `PtInRect` query is cheap and correct instead.
+`focused` is read via `getFrontStatePtr()` (the last-synced/confirmed copy), not the back buffer being mutated mid-frame by `WM_SETFOCUS`/`WM_KILLFOCUS`. There's no existing "cursor inside window" flag reliable enough for a point-in-time synchronous check (`mouseTracking`, even as per-window state — see section 20, is enter/leave bookkeeping driven by message arrival, not something safe to sample synchronously at an arbitrary call time) — a direct `GetCursorPos` checked against the cached `liveClientRect` is cheap and correct instead.
 
 ### Why capturingWindowId is global, not per-window
 Absolute cursor position (`MMouseState`, read by `MW::getCursorPos()`) is a single instance on `MGlobal`, not duplicated per window — so the "is anybody capturing" marker that gates freezing it must live there too:
@@ -630,10 +661,7 @@ std::optional<MWindowID> capturingWindowId;
 
 ### Clipping and hiding
 ```cpp
-POINT tl{client.left, client.top}, br{client.right, client.bottom};
-ClientToScreen(hwnd, &tl); ClientToScreen(hwnd, &br);
-RECT clip{tl.x, tl.y, br.x, br.y};
-ClipCursor(&clip);             // confines the OS cursor to this window's client rect
+ClipCursor(&liveClientRect);   // confines the OS cursor to this window's draw area
 
 if(hideCursor) ShowCursor(FALSE);
 ```
@@ -975,7 +1003,7 @@ struct MDisplayDisconnectedEvent { MMonitorID id; };
 ```
 
 ### Cursor position
-`getCursorPos()` returns the cached value from `poll()` — no syscall. All button events use this same per-frame snapshot. This is acceptable because high-precision mice pair with high FPS.
+`getCursorPos()` returns the cached value from `poll()` — no syscall. All button events use this same per-frame snapshot, converted to the target window's coordinate space. This is acceptable because high-precision mice pair with high FPS.
 
 ---
 

@@ -32,6 +32,13 @@ inline bool operator!=(const RECT& r1, const RECT& r2)
     return !(r1 == r2);
 }
 
+// Draw area rect -> whole window rect (position and size). Pure computation.
+inline RECT clientToFrame(RECT client, DWORD style, UINT dpi)
+{
+    AdjustWindowRectExForDpi(&client, style, FALSE, 0, dpi);
+    return client;
+}
+
 inline RECT MRectToRECT(const MRect& mr, float scale)
 {
     return RECT{

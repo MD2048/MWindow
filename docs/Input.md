@@ -61,10 +61,13 @@ This also discards IME-composed text: by the time an IME composition commits, Wi
 ## Mouse
 
 ```cpp
-MPoint pos = MW::getCursorPos(); // logical, sampled once per poll()
+MPoint pos   = MW::getCursorPos();     // logical desktop space, sampled once per poll()
+MPoint local = window.getCursorPos();  // in the window's pointer coordinate space
 ```
 
 Cursor position is sampled once at the start of each `poll()` call. All events in a frame share this position.
+
+The cached state (`MW::getCursorPos()`, `getInputState()`) is always in desktop space. Event positions and `window.getCursorPos()` follow the window's `MCoordSpace`, which is draw-area-local by default. See [Coordinates](Coordinates.md#pointer-coordinate-space).
 
 While a window has mouse capture active (`window.startMouseCapture()`), `getCursorPos()` freezes at the position it had the instant capture began, regardless of physical mouse movement — `MMouseMoveEvent` deltas keep flowing normally. See [Threading](Threading.md#exception-mouse-capture--main-thread-only).
 

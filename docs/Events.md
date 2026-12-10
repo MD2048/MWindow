@@ -106,8 +106,8 @@ MW::unregisterGlobalEventHandler(id);
 | Event | Fields | Notes |
 |---|---|---|
 | `MCloseRequestEvent` | empty | OS or user requested close. Nothing is destroyed unless the app calls `window.close()`. |
-| `MResizeEvent` | `MSize new_size` | Logical pixels |
-| `MMoveEvent` | `MPoint new_pos` | Logical, virtual desktop space |
+| `MResizeEvent` | `MSize new_size` | Draw area size, logical pixels |
+| `MMoveEvent` | `MPoint new_pos` | Draw area top-left, logical virtual desktop space |
 | `MFocusChangeEvent` | `bool focused` | Pushed on creation too, if the window gets initial focus |
 | `MVisibilityChangeEvent` | `bool isVisible` | false when minimized |
 | `MMonitorChangeEvent` | MMonitorID old_mon, MMonitorID new_mon | Resize your swapchain |
@@ -119,6 +119,10 @@ MW::unregisterGlobalEventHandler(id);
 | `MKeyPressEvent` | `MMicroSec timestamp`, `MKey key`, `MMods mods` | |
 | `MKeyReleaseEvent` | `MMicroSec timestamp`, `MKey key`, `MMods mods` | |
 | `MCharEvent` | std::string input | UTF-8 text input. Includes Backspace and Enter — app decides meaning. |
+
+### Pointer positions
+
+`pos` and `new_pos` in mouse button, touch and stylus events are relative to the receiving window's draw area by default, or in desktop space if the window uses `MCoordSpace::Global`. See [Coordinates](Coordinates.md#pointer-coordinate-space). `dx` and `dy` are the same in both spaces.
 
 ### Mouse Events
 

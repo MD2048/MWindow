@@ -195,6 +195,10 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             LONG w = LOWORD(lParam);
             LONG h = HIWORD(lParam);
 
+            RECT& live {mw->getLiveClientRect()};
+            live.right = live.left + w;
+            live.bottom = live.top + h;
+
             if(!(r.right-r.left == w && r.bottom-r.top == h))
             {
                 r.right += w - (r.right - r.left);
@@ -220,10 +224,13 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_MOVE:
         {
             RECT& r {state->currentRect};
-            RECT rc;
-            GetWindowRect(hwnd, &rc);
-            int x = rc.left;
-            int y = rc.top;
+            // lParam = draw area top-left in physical screen px, signed
+            int x = GET_X_LPARAM(lParam);
+            int y = GET_Y_LPARAM(lParam);
+
+            RECT& live {mw->getLiveClientRect()};
+            OffsetRect(&live, x - live.left, y - live.top);
+
             if(!(r.left == x && r.top == y))
             {
                 LONG dfx = x - r.left;
@@ -248,17 +255,41 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             return 1;
         }
         case WM_WINDOWPOSCHANGED:
-            break;
+        {
+            const WINDOWPOS* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+            RECT f {state->frameRect};
+            if(!(wp->flags & SWP_NOMOVE))
+                OffsetRect(&f, wp->x - f.left, wp->y - f.top);
+            if(!(wp->flags & SWP_NOSIZE))
+            {
+                f.right = f.left + wp->cx;
+                f.bottom = f.top + wp->cy;
+            }
+            if(f != state->frameRect)
+            {
+                state->frameRect = f;
+                mw->setStateChange();
+            }
+            break; // DefWindowProcW sends WM_MOVE / WM_SIZE from here
+        }
 
         case WM_DPICHANGED:
         {
-            float dpiScale = (float)LOWORD(wParam) / 96.0f;
-            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            const UINT dpi = LOWORD(wParam);
+            RECT target = *reinterpret_cast<const RECT*>(lParam); // Windows' suggestion
+
+            mw->setWindowDpi(dpi);
+
+            // Sent from inside our own SetWindowPos: the requested draw area is already
+            // sized for the destination, so the suggested rect would scale it a second time.
+            // Keep the request; only title bar and borders change with the DPI.
+            if(auto client = mw->takePlacement())
+                target = clientToFrame(*client, state->windowStyle, dpi);
 
             SetWindowPos(hwnd, nullptr, 
-                suggested->left, suggested->top,
-                suggested->right - suggested->left,
-                suggested->bottom - suggested->top,
+                target.left, target.top,
+                target.right - target.left,
+                target.bottom - target.top,
                 SWP_NOZORDER | SWP_NOACTIVATE
             );
             return 1;
@@ -338,7 +369,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 stylusst.inRange = true;
                 stylusst.pos     = pos;
 
-                global->push(MStylusEnterEvent{ts,pos}, hwnd);
+                global->push(MStylusEnterEvent{ts,mw->toEventSpace(pi.ptPixelLocation, pos)}, hwnd);
             }
             return 0;
         }
@@ -357,7 +388,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 stylusst.inContact = false;
                 stylusst.pos       = pos;
 
-                global->push(MStylusLeaveEvent{ts,pos},hwnd);
+                global->push(MStylusLeaveEvent{ts,mw->toEventSpace(pi.ptPixelLocation, pos)},hwnd);
             }
             return 0;
         }
@@ -377,7 +408,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 touchst.activePoints[id] = pos;
 
-                global->push(MTouchBeginEvent{ts,id,pos},hwnd);
+                global->push(MTouchBeginEvent{ts,id,mw->toEventSpace(pi.ptPixelLocation, pos)},hwnd);
             }
             else if (pi.pointerType == PT_PEN) {
                 auto& stylusst = std::get<MStylusState>((*global->getBackStatePtr())[static_cast<size_t>(MDeviceType::Stylus)]);
@@ -386,7 +417,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 stylusst.inRange   = true;
                 stylusst.pos       = pos;
 
-                global->push(MStylusDownEvent{ts,pos},hwnd);
+                global->push(MStylusDownEvent{ts,mw->toEventSpace(pi.ptPixelLocation, pos)},hwnd);
             }
             return 0;
         }
@@ -412,7 +443,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 old = pos;
 
-                global->push(MTouchMoveEvent{ts,id,pos,dx,dy},hwnd);
+                global->push(MTouchMoveEvent{ts,id,mw->toEventSpace(pi.ptPixelLocation, pos),dx,dy},hwnd);
             }
             else if (pi.pointerType == PT_PEN) {
                 auto& stylusst = std::get<MStylusState>((*global->getBackStatePtr())[static_cast<size_t>(MDeviceType::Stylus)]);
@@ -424,9 +455,9 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 bool inContact = (pi.pointerFlags & POINTER_FLAG_INCONTACT);
 
                 if (inContact)
-                    global->push(MStylusMoveEvent{ts,pos,dx,dy},hwnd);
+                    global->push(MStylusMoveEvent{ts,mw->toEventSpace(pi.ptPixelLocation, pos),dx,dy},hwnd);
                 else
-                    global->push(MStylusHoverEvent{ts,pos,dx,dy},hwnd);
+                    global->push(MStylusHoverEvent{ts,mw->toEventSpace(pi.ptPixelLocation, pos),dx,dy},hwnd);
             }
             return 0;
         }
@@ -445,7 +476,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 uint32_t id = pi.pointerId;
                 touchst.activePoints.erase(id);
 
-                global->push(MTouchEndEvent{ts,id,pos},hwnd);
+                global->push(MTouchEndEvent{ts,id,mw->toEventSpace(pi.ptPixelLocation, pos)},hwnd);
             }
             else if (pi.pointerType == PT_PEN) {
                 auto& stylusst = std::get<MStylusState>((*global->getBackStatePtr())[static_cast<size_t>(MDeviceType::Stylus)]);
@@ -453,7 +484,7 @@ LRESULT CALLBACK MWindowWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 stylusst.inContact = false;
                 stylusst.pos       = pos;
 
-                global->push(MStylusUpEvent{ts,pos},hwnd);
+                global->push(MStylusUpEvent{ts,mw->toEventSpace(pi.ptPixelLocation, pos)},hwnd);
             }
             return 0;
         }
@@ -574,6 +605,7 @@ LRESULT CALLBACK NotificationWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                             float physY = (ms.lLastY  / 65535.f) * desktopH;
 
                             POINT p{ (LONG)physX, (LONG)physY };
+                            global->cursorPhys = p;
                             HMONITOR hMon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
                             float scale   = global->dpiFromHandle(hMon);
 
@@ -613,15 +645,22 @@ LRESULT CALLBACK NotificationWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                         { RI_MOUSE_BUTTON_5_DOWN,      RI_MOUSE_BUTTON_5_UP,      MMouseButton::X2     },
                     };
 
+                    // Button events carry the position in the focused window's coordinate space.
+                    // msst.p (the cached state) stays global.
+                    MPoint eventPos = msst.p;
+                    if(global->focusedWindow)
+                        if(auto target = global->ptrFromID(*global->focusedWindow))
+                            eventPos = (*target)->toEventSpace(global->cursorPhys, msst.p);
+
                     for (auto& [downFlag, upFlag, button] : kButtonMap) {
                         if (ms.usButtonFlags & downFlag) {
                             msst.buttons.set(static_cast<size_t>(button));
-                            global->push(MMouseButtonPressEvent{ ts, button, msst.p,
+                            global->push(MMouseButtonPressEvent{ ts, button, eventPos,
                                 std::get<MKeyboardState>((*state)[(size_t)MW::MDeviceType::Keyboard]).mods}, nullptr);
                         }
                         if (ms.usButtonFlags & upFlag) {
                             msst.buttons.reset(static_cast<size_t>(button));
-                            global->push(MMouseButtonReleaseEvent{ ts, button, msst.p,
+                            global->push(MMouseButtonReleaseEvent{ ts, button, eventPos,
                             std::get<MKeyboardState>((*state)[(size_t)MW::MDeviceType::Keyboard]).mods}, nullptr);
                         }
                     }
@@ -860,6 +899,7 @@ namespace MW {
             // (via capturedCursorPos), not this internal tracking value.
             POINT p{};
             GetCursorPos(&p);
+            cursorPhys = p;
             HANDLE hMon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
             float scale = dpiFromHandle(hMon);
             auto* state = getBackStatePtr();

@@ -6,12 +6,40 @@ Everything in MWindow uses **logical pixels** with one exception: `getPhysicalSi
 
 | Thing | Unit |
 |---|---|
-| Window size (`getSize()`) | Logical |
-| Window position (`getTopLeftCorner()`) | Logical |
-| Event positions | Logical |
+| Draw area size (`getSize()`, `MResizeEvent`) | Logical |
+| Draw area position (`getTopLeftCorner()`, `MMoveEvent`) | Logical |
+| Whole window (`getFullBounds()`) | Logical |
+| Event positions | Logical, draw-area-local or desktop per window |
 | Monitor layout | Logical |
 | Cursor position (`MW::getCursorPos()`) | Logical |
 | `getPhysicalSize()` | Physical — pass to swapchain |
+
+## Draw Area vs Full Bounds
+
+A window's position and size always mean its **draw area** (client area): the part you render into, without title bar and borders. This holds for `getTopLeftCorner()`, `getSize()`, `getRect()`, `setTopLeftCorner()`, `resize()`, `MWindowDesc::rect`, `MMoveEvent` and `MResizeEvent`.
+
+`getFullBounds()` returns the whole window including decorations. On Windows this is the layout frame (what `GetWindowRect` reports), which includes the invisible resize borders on the left, right and bottom.
+
+`MWindowDesc::centered = true` centers the whole window on its monitor.
+
+## Pointer Coordinate Space
+
+Each window chooses the space of the pointer positions it receives:
+
+```cpp
+MWindowDesc desc;
+desc.pointerCoordSpace = MCoordSpace::Local;        // default
+window.setPointerCoordSpace(MCoordSpace::Global);   // queued, applied by poll()
+```
+
+| | `Local` (default) | `Global` |
+|---|---|---|
+| Mouse button, touch and stylus event positions | Relative to the draw area's top-left | Desktop space |
+| `window.getCursorPos()` | Relative to the draw area's top-left | Desktop space |
+
+`MW::getCursorPos()` and `MW::getInputState()` are always in desktop space.
+
+Local positions are computed from physical pixels and divided by the window's DPI scale, so they stay exact when monitors have different scales. They can be negative or larger than the draw area, for example for a click on the title bar of the focused window.
 
 ## Definition
 
@@ -53,6 +81,8 @@ uint32_t newHeightPx = window.getPhysicalSize().height;
 ```
 
 The window's logical size does not change on a DPI change — only the scale factor changes.
+
+If `resize()` leaves most of the window on a monitor with another scale, the window stays where it is physically. Its logical position therefore changes, and `MMoveEvent` reports the new one.
 
 ## Multi-Monitor DPI Policy
 

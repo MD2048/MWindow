@@ -16,9 +16,15 @@ namespace MW
 
     enum class MWindowMode : uint32_t  { Windowed, Fullscreen, BorderlessFullscreen };
 
+    // Coordinate space of pointer positions (mouse button, touch, stylus) in the events a
+    // window receives, and of MWindowView::getCursorPos().
+    //   Local  — relative to the window's draw area top-left (for UI hit testing)
+    //   Global — logical desktop space, same as MW::getCursorPos() and getInputState()
+    enum class MCoordSpace : uint32_t { Local, Global };
+
     struct MWindowDesc {
         std::string      title   = "MWindow";
-        MRect            rect    = {100,100,800,600};
+        MRect            rect    = {100,100,800,600}; // draw area (client area), logical desktop px
         MWindowMode      mode    = MWindowMode::Windowed;
 
         bool resizable  = true;     // best effort
@@ -28,6 +34,8 @@ namespace MW
         bool centered   = true;
 
         bool textInputEnabled = true;
+
+        MCoordSpace pointerCoordSpace = MCoordSpace::Local;
 
         MMonitorID monitor;
 
@@ -57,6 +65,14 @@ namespace MW
             case MWindowMode::Windowed: return os << "Windowed";
             case MWindowMode::Fullscreen: return os << "Fullscreen";
             case MWindowMode::BorderlessFullscreen: return os << "BorderlessFullscreen";
+            default: return os << "???";
+        }
+    }
+
+    inline std::ostream& operator<<(std::ostream& os, const MCoordSpace& space) {
+        switch(space) {
+            case MCoordSpace::Local: return os << "Local";
+            case MCoordSpace::Global: return os << "Global";
             default: return os << "???";
         }
     }

@@ -103,6 +103,9 @@ namespace MW {
 
         std::optional<MWindowID> capturingWindowId; // nullopt = nobody capturing the mouse
         MPoint capturedCursorPos; // snapshot taken the instant capture starts; see getCursorPos()
+        // Physical screen px counterparts of the cursor position, for window-local conversion
+        POINT cursorPhys{};
+        POINT capturedCursorPhys{};
 
         // Lifecycle and callbacks
         MGlobal(const MInitConfig& config);

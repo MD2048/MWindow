@@ -28,13 +28,16 @@ namespace MW
         state2.desc = desc;
         float scale = 0;
 
-        state2.windowStyle |= WS_OVERLAPPED;
+        // Windows forces a caption onto every overlapped window, even with decorated = false.
+        // The cached style must include it, or draw area <-> frame conversions are wrong.
+        state2.windowStyle |= WS_OVERLAPPED | WS_CAPTION;
         if(state2.desc.resizable)
             state2.windowStyle |= (WS_THICKFRAME | WS_MAXIMIZEBOX);
         if(state2.desc.decorated)
-            state2.windowStyle |= (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+            state2.windowStyle |= (WS_SYSMENU | WS_MINIMIZEBOX);
 
         DWORD curStyle = 0;
+        RECT createRect{};  // whole window, physical
 
         if(desc.mode == MWindowMode::Windowed)
         {
@@ -42,6 +45,7 @@ namespace MW
             scale = global->monitorFromPoint(desc.rect.topLeft()).dpiScale;
 
             state2.currentRect = MRectToRECT(desc.rect, scale);
+            createRect = clientToFrame(state2.currentRect, curStyle, static_cast<UINT>(scale*96.0f));
         }
         else
         {
@@ -55,6 +59,7 @@ namespace MW
             scale = mon.dpiScale;
 
             curStyle = WS_POPUP;
+            createRect = state2.currentRect;
 
             state2.preFullscreenRect = MRectToRECT(desc.rect, scale);
         }
@@ -67,10 +72,10 @@ namespace MW
             L"MWindow",
             toWide(desc.title).c_str(),
             curStyle,
-            static_cast<int>(state2.desc.rect.x*scale),
-            static_cast<int>(state2.desc.rect.y*scale),
-            static_cast<int>(state2.desc.rect.width*scale),
-            static_cast<int>(state2.desc.rect.height*scale),
+            createRect.left,
+            createRect.top,
+            createRect.right - createRect.left,
+            createRect.bottom - createRect.top,
             nullptr,
             nullptr,
             GetModuleHandle(nullptr),
@@ -84,6 +89,7 @@ namespace MW
             return;
         }
         id = global->registerWindow(reinterpret_cast<void*>(hw), this);
+        windowDpi = GetDpiForWindow(hw); // once: no message has reported it yet
 
         SetWindowLongPtr(hw, GWLP_USERDATA, (LONG_PTR)global);
 
@@ -108,49 +114,49 @@ namespace MW
         MMonitor mon = global->monitorFromHandle(MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST)).value();
         state2.desc.monitor = mon.id;
 
-        if(state2.desc.centered)
-        {   
-            RECT mon_rc = MRectToRECT(mon.rect,mon.dpiScale);
-            RECT wa{ MRectToRECT(desc.rect,mon.dpiScale) };
-
-            int x = wa.left + ((mon_rc.right - mon_rc.left) - (wa.right - wa.left)) / 2;
-            int y = wa.top  + ((mon_rc.bottom - mon_rc.top) - (wa.bottom - wa.top)) / 2;
-            wa.left += x; wa.right += x; wa.top += y; wa.bottom += y;
-            
-            if(desc.mode == MWindowMode::Windowed)
-            {
-                SetWindowPos(hw,nullptr,
-                    wa.left, wa.top,
-                    0,0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                state2.desc.rect = RECTToMRect(wa, scale);
-                state2.currentRect = wa;
-            }
-            else {
-                state2.preFullscreenRect = wa;
-            }
-            
-        }
-
+        // Messages sent during CreateWindowExW were dropped (see above), so the cached
+        // rects are computed here. Later changes arrive through WM_WINDOWPOSCHANGED,
+        // WM_MOVE and WM_SIZE.
         if(desc.mode == MWindowMode::Windowed)
         {
-            RECT r{ MRectToRECT(state2.desc.rect,scale) };
-            r.right -= r.left;
-            r.bottom -= r.top;
-            r.left = 0; r.top = 0;
+            const UINT dpi = static_cast<UINT>(mon.dpiScale*96.0f);
+            RECT client = MRectToRECT(state2.desc.rect, mon.dpiScale);
+            RECT frame = clientToFrame(client, state2.windowStyle, dpi);
 
-            AdjustWindowRectExForDpi(
-                &r,
-                state2.windowStyle,
-                FALSE,
-                0,
-                static_cast<UINT>(global->getMonitor(state2.desc.monitor).value().dpiScale*96.0f)
-            );
+            if(state2.desc.centered)
+            {
+                // Centers the whole window; desc.rect's position only picks the monitor
+                RECT mon_rc = MRectToRECT(mon.rect,mon.dpiScale);
+                const LONG x = mon_rc.left + ((mon_rc.right - mon_rc.left) - (frame.right - frame.left)) / 2;
+                const LONG y = mon_rc.top  + ((mon_rc.bottom - mon_rc.top) - (frame.bottom - frame.top)) / 2;
+                OffsetRect(&client, x - frame.left, y - frame.top);
+                OffsetRect(&frame,  x - frame.left, y - frame.top);
+            }
+
+            state2.currentRect = client;
+            state2.frameRect = frame;
+            state2.desc.rect = RECTToMRect(client, mon.dpiScale);
+
             SetWindowPos(hw,nullptr,
-                0,0,
-                r.right-r.left,r.bottom-r.top,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                frame.left, frame.top,
+                frame.right-frame.left, frame.bottom-frame.top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        else
+        {
+            state2.frameRect = state2.currentRect;
+            if(state2.desc.centered)
+            {
+                // Where the window goes when it leaves fullscreen
+                RECT mon_rc = MRectToRECT(mon.rect,mon.dpiScale);
+                RECT wa{ MRectToRECT(desc.rect,mon.dpiScale) };
+                OffsetRect(&wa,
+                    mon_rc.left + ((mon_rc.right - mon_rc.left) - (wa.right - wa.left)) / 2 - wa.left,
+                    mon_rc.top  + ((mon_rc.bottom - mon_rc.top) - (wa.bottom - wa.top)) / 2 - wa.top);
+                state2.preFullscreenRect = wa;
+            }
+        }
+        liveClientRect = state2.currentRect;
         if(state2.desc.icon.has_value())
         {
             icon_handle = createHIconFromRGBA(*state2.desc.icon);
@@ -203,11 +209,24 @@ namespace MW
         return back_state;
     }
 
+    void MWindowImpl::placeWindow(const RECT& client, DWORD style, UINT flags) {
+        const RECT frame = clientToFrame(client, style, windowDpi);
+
+        // Moving onto a monitor with another DPI sends WM_DPICHANGED from inside this call
+        placement = client;
+        SetWindowPos(hwnd, nullptr,
+            frame.left, frame.top,
+            frame.right - frame.left, frame.bottom - frame.top,
+            flags | SWP_NOZORDER | SWP_NOACTIVATE);
+        placement.reset();
+    }
+
     void MWindowImpl::setStateChange() { state_change.store(true,std::memory_order_release); }
         
     void MWindowImpl::handleStateRequests() {
+        // The flag stays set: it also covers OS changes recorded since the last poll(),
+        // which syncState() still has to publish.
         if(!state_change.load(std::memory_order_acquire)) return;
-        state_change.store(false, std::memory_order_release);
 
         std::lock_guard<std::mutex> lock(back_state_lock);
 
@@ -248,6 +267,10 @@ namespace MW
         {
             front.desc.textInputEnabled = back.desc.textInputEnabled;
         }
+        if(back.desc.pointerCoordSpace != front.desc.pointerCoordSpace)
+        {
+            front.desc.pointerCoordSpace = back.desc.pointerCoordSpace;
+        }
         if(back.iconVersion != front.iconVersion)
         {
             HICON newIcon = back.desc.icon.has_value() ? createHIconFromRGBA(*back.desc.icon) : nullptr;
@@ -279,10 +302,15 @@ namespace MW
         }
         if(back.desc.rect.size() != front.desc.rect.size())
         {   
-            front.desc.rect = back.desc.rect;
+            // Size only: the position is compared (and applied) separately below
+            front.desc.rect.width = back.desc.rect.width;
+            front.desc.rect.height = back.desc.rect.height;
             RECT r{0,0,0,0};
             UINT dpi = static_cast<UINT>((float)global->getMonitor(back.desc.monitor).value().dpiScale*96.0f);
-            if(back.desc.mode == MWindowMode::Windowed)
+            // With a move pending too, the move below applies both at once: sizing first,
+            // on the old monitor, would record the size at the wrong DPI.
+            if(back.desc.mode == MWindowMode::Windowed
+                && back.desc.rect.topLeft() == front.desc.rect.topLeft())
             {
                 r = back.currentRect;
 
@@ -294,18 +322,23 @@ namespace MW
                     MMonitor new_mon = global->monitorFromHandle(h).value();
                     dpi = static_cast<UINT>((float)new_mon.dpiScale*96.0f);
                     r = MRectToRECT(back.desc.rect,dpi/96.0f);
+                    // A pure resize doesn't move the window, but its logical position
+                    // changes with the scale
+                    OffsetRect(&r, liveClientRect.left - r.left, liveClientRect.top - r.top);
+                    back.desc.rect.x = r.left / new_mon.dpiScale;
+                    back.desc.rect.y = r.top  / new_mon.dpiScale;
+                    front.desc.rect.x = back.desc.rect.x;
+                    front.desc.rect.y = back.desc.rect.y;
+                    global->push(MMoveEvent{back.desc.rect.topLeft()}, hwnd);
                     front.currentRect = r;
                     back.currentRect = r;
-                    AdjustWindowRectExForDpi(&r, back.windowStyle, FALSE, 0, dpi);
 
                     global->push(MMonitorChangeEvent{back.desc.monitor,new_mon.id},hwnd);
                     back.desc.monitor = new_mon.id;
                     front.desc.monitor = back.desc.monitor;
                 }
 
-                SetWindowPos(hwnd, nullptr, 0, 0,
-                    r.right - r.left, r.bottom - r.top,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                placeWindow(back.currentRect, back.windowStyle, SWP_NOMOVE);
             }
         }
         if(back.preFullscreenRect != front.preFullscreenRect)
@@ -314,12 +347,11 @@ namespace MW
         }
         if(back.desc.rect.topLeft() != front.desc.rect.topLeft())
         {
-            RECT r{0,0,0,0};
             UINT dpi = static_cast<UINT>((float)global->getMonitor(back.desc.monitor).value().dpiScale*96.0f);
             if(back.desc.mode == MWindowMode::Windowed)
             {
                 front.desc.rect = back.desc.rect;
-                r = back.currentRect;
+                RECT r = back.currentRect;
 
                 HANDLE h = global->handleFromID(back.desc.monitor).value();
                 if(recalculateMonitor(h,r))
@@ -329,22 +361,13 @@ namespace MW
                     r = MRectToRECT(back.desc.rect,dpi/96.0f);
                     front.currentRect = r;
                     back.currentRect = r;
-                    AdjustWindowRectExForDpi(&r, back.windowStyle, FALSE, 0, dpi);
-                    SetWindowPos(hwnd, nullptr,
-                        0,0,
-                        r.right-r.left, r.bottom-r.top,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-
 
                     global->push(MMonitorChangeEvent{back.desc.monitor,new_mon.id}, hwnd);
                     back.desc.monitor = new_mon.id;
                     front.desc.monitor = back.desc.monitor;
                 }
-            
-                SetWindowPos(hwnd, nullptr,
-                    static_cast<int>(back.currentRect.left), static_cast<int>(back.currentRect.top),
-                    0, 0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+                placeWindow(back.currentRect, back.windowStyle, 0);
             }
         }
         if(back.desc.mode != front.desc.mode)
@@ -354,20 +377,29 @@ namespace MW
             DWORD style = back.desc.visible ? WS_VISIBLE : 0;
             if(back.desc.mode == MWindowMode::Windowed)
             {
-                RECT& r = back.preFullscreenRect;
-                RECT rectSz{0,0,r.right-r.left,r.bottom-r.top};
                 style |= back.windowStyle;
-                AdjustWindowRectExForDpi(&rectSz, style, FALSE, 0, dpi);
+                RECT client = back.preFullscreenRect;
+
+                // setTopLeftCorner() during fullscreen may have put it on another monitor;
+                // the rect is still expressed in this monitor's scale then.
+                HANDLE h = global->handleFromID(back.desc.monitor).value();
+                if(recalculateMonitor(h,client))
+                {
+                    MMonitor new_mon = global->monitorFromHandle(h).value();
+                    const MRect logical = RECTToMRect(client, dpi/96.0f);
+                    dpi = static_cast<UINT>(new_mon.dpiScale*96.0f);
+                    client = MRectToRECT(logical, dpi/96.0f);
+
+                    global->push(MMonitorChangeEvent{back.desc.monitor,new_mon.id}, hwnd);
+                    back.desc.monitor = new_mon.id;
+                    front.desc.monitor = back.desc.monitor;
+                }
+
                 SetWindowLongW(hwnd, GWL_STYLE, style);
-                SetWindowPos(hwnd, nullptr,
-                    r.left,
-                    r.top,
-                    rectSz.right - rectSz.left,
-                    rectSz.bottom - rectSz.top,
-                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
-                back.currentRect = back.preFullscreenRect;
-                front.currentRect = back.preFullscreenRect;
-                front.desc.rect = RECTToMRect(back.preFullscreenRect,dpi/96.0f);
+                placeWindow(client, style, SWP_FRAMECHANGED);
+                back.currentRect = client;
+                front.currentRect = client;
+                front.desc.rect = RECTToMRect(client,dpi/96.0f);
                 back.desc.rect = front.desc.rect;
             }
             else
@@ -417,8 +449,13 @@ namespace MW
         if(state->desc.mode == MWindowMode::Windowed)
         {
             RECT r{MRectToRECT(state->desc.rect,new_mon.dpiScale)};
+            // The window isn't moved here, so keep the draw area origin the OS reported
+            OffsetRect(&r, liveClientRect.left - r.left, liveClientRect.top - r.top);
             if(r != state->currentRect) {
                 state->currentRect = r;
+                state->desc.rect.x = liveClientRect.left / new_mon.dpiScale;
+                state->desc.rect.y = liveClientRect.top  / new_mon.dpiScale;
+                setStateChange();
                 AdjustWindowRectExForDpi(&r, state->windowStyle,FALSE, 0,static_cast<UINT>(new_mon.dpiScale*96.f));
                 SetWindowPos(hwnd, nullptr,0,0,
                         r.right-r.left, r.bottom-r. top,
@@ -559,7 +596,9 @@ namespace MW
             state.desc.rect.width = sz.width;
             state.desc.rect.height = sz.height;
 
-            state.currentRect = MRectToRECT(state.desc.rect,scale);
+            const RECT r = MRectToRECT(state.desc.rect,scale);
+            state.currentRect.right  = state.currentRect.left + (r.right - r.left);
+            state.currentRect.bottom = state.currentRect.top  + (r.bottom - r.top);
         }
         else
         {
@@ -588,7 +627,9 @@ namespace MW
             state.desc.rect.x = p.x;
             state.desc.rect.y = p.y;
 
-            state.currentRect = MRectToRECT(state.desc.rect,scale);
+            OffsetRect(&state.currentRect,
+                static_cast<LONG>(p.x*scale) - state.currentRect.left,
+                static_cast<LONG>(p.y*scale) - state.currentRect.top);
         }
         else
         {
@@ -608,6 +649,44 @@ namespace MW
 
     MRect MWindowImpl::getRect() const {
         return getFrontStatePtr()->desc.rect;
+    }
+
+    MRect MWindowImpl::getFullBounds() const {
+        return RECTToMRect(getFrontStatePtr()->frameRect, getDpiScale());
+    }
+
+    void MWindowImpl::setPointerCoordSpace(MCoordSpace space) {
+        std::lock_guard<std::mutex> lock(back_state_lock);
+
+        MWindowState& state = *getBackStatePtr();
+
+        if(state.desc.pointerCoordSpace == space) return;
+        state.desc.pointerCoordSpace = space;
+        state_change.store(true,std::memory_order_release);
+    }
+
+    MCoordSpace MWindowImpl::getPointerCoordSpace() const {
+        return getFrontStatePtr()->desc.pointerCoordSpace;
+    }
+
+    MPoint MWindowImpl::getCursorPos() const {
+        const MWindowState& state = *getFrontStatePtr();
+        if(state.desc.pointerCoordSpace == MCoordSpace::Global)
+            return global->getCursorPos();
+
+        // Frozen while any window captures the mouse, like MW::getCursorPos()
+        const POINT p = global->capturingWindowId.has_value() ? global->capturedCursorPhys : global->cursorPhys;
+        const float scale = getDpiScale();
+        return { (p.x - state.currentRect.left) / scale, (p.y - state.currentRect.top) / scale };
+    }
+
+    MPoint MWindowImpl::toEventSpace(POINT phys, MPoint globalPos) const {
+        if(getFrontStatePtr()->desc.pointerCoordSpace == MCoordSpace::Global)
+            return globalPos;
+
+        // Subtract in physical px, then apply this window's scale: exact across mixed-DPI monitors
+        const float scale = global->getMonitor(getBackStatePtr()->desc.monitor).value().dpiScale;
+        return { (phys.x - liveClientRect.left) / scale, (phys.y - liveClientRect.top) / scale };
     }
 
     void MWindowImpl::setWindowMode(MWindowMode mode) {
@@ -656,17 +735,8 @@ namespace MW
         POINT p{};
         if(!GetCursorPos(&p)) return false;
 
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        POINT local = p;
-        ScreenToClient(hwnd, &local);
-        if(!PtInRect(&client, local)) return false;                // cursor-inside-client-area check
-
-        POINT tl{client.left, client.top}, br{client.right, client.bottom};
-        ClientToScreen(hwnd, &tl);
-        ClientToScreen(hwnd, &br);
-        RECT clip{tl.x, tl.y, br.x, br.y};
-        if(!ClipCursor(&clip)) return false;
+        if(!PtInRect(&liveClientRect, p)) return false;            // cursor-inside-client-area check
+        if(!ClipCursor(&liveClientRect)) return false;
 
         captureHidCursor = hideCursor;
         if(hideCursor) ShowCursor(FALSE);
@@ -676,6 +746,7 @@ namespace MW
         // capturedCursorPos once capturingWindowId is set, so reading it after would
         // just read the not-yet-initialized snapshot back into itself.
         global->capturedCursorPos = global->getCursorPos();
+        global->capturedCursorPhys = global->cursorPhys;
         global->capturingWindowId = id;
         return true;
     }
@@ -703,13 +774,7 @@ namespace MW
     void MWindowImpl::updateCaptureClip() {
         if(!mouseCaptured) return;
 
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        POINT tl{client.left, client.top}, br{client.right, client.bottom};
-        ClientToScreen(hwnd, &tl);
-        ClientToScreen(hwnd, &br);
-        RECT clip{tl.x, tl.y, br.x, br.y};
-        ClipCursor(&clip);
+        ClipCursor(&liveClientRect);
     }
 
 } // namespace MW

@@ -155,6 +155,12 @@ namespace MW {
     MPoint MWindowView::getTopLeftCorner() const { return withWindowOr(id, MPoint{}, [](MWindow& w) { return w.getTopLeftCorner(); }); }
 
     MRect MWindowView::getRect() const { return withWindowOr(id, MRect{}, [](MWindow& w) { return w.getRect(); }); }
+    MRect MWindowView::getFullBounds() const { return withWindowOr(id, MRect{}, [](MWindow& w) { return w.getFullBounds(); }); }
+
+    void MWindowView::setPointerCoordSpace(MCoordSpace space) const { withWindow(id, [=](MWindow& w) { w.setPointerCoordSpace(space); }); }
+    MCoordSpace MWindowView::getPointerCoordSpace() const { return withWindowOr(id, MCoordSpace::Local, [](MWindow& w) { return w.getPointerCoordSpace(); }); }
+
+    MPoint MWindowView::getCursorPos() const { return withWindowOr(id, MPoint{}, [](MWindow& w) { return w.getCursorPos(); }); }
 
     void        MWindowView::setWindowMode(MWindowMode mode) const { withWindow(id, [=](MWindow& w) { w.setWindowMode(mode); }); }
     MWindowMode MWindowView::getWindowMode() const { return withWindowOr(id, MWindowMode::Windowed, [](MWindow& w) { return w.getWindowMode(); }); }

@@ -81,7 +81,9 @@ namespace MW {
         virtual void setTextInputEnabled(bool enabled) = 0;
         [[nodiscard]] virtual bool isTextInputEnabled() const = 0;
 
-        // Every coordinate in logical desktop space
+        // Every coordinate in logical desktop space. Size and position refer to the
+        // draw area (client area), without title bar and borders. Use getFullBounds()
+        // for the whole window.
 
         virtual void     resize(MSize sz) = 0;
         virtual MSize getSize()  const = 0;
@@ -89,7 +91,15 @@ namespace MW {
         virtual void  setTopLeftCorner(MPoint p) = 0;
         virtual MPoint getTopLeftCorner() const = 0;
 
-        virtual MRect getRect() const = 0;
+        virtual MRect getRect() const = 0;          // draw area
+        virtual MRect getFullBounds() const = 0;    // including decorations and resize borders
+
+        // Space of the pointer positions in this window's events, and of getCursorPos()
+        virtual void        setPointerCoordSpace(MCoordSpace space) = 0;
+        virtual MCoordSpace getPointerCoordSpace() const = 0;
+
+        // Cursor position in this window's pointer coordinate space
+        virtual MPoint getCursorPos() const = 0;
 
         virtual void        setWindowMode(MWindowMode mode) = 0;
         virtual MWindowMode getWindowMode() const = 0;
@@ -161,7 +171,9 @@ namespace MW {
         void setTextInputEnabled(bool enabled) const;
         [[nodiscard]] bool isTextInputEnabled() const;
 
-        // Every coordinate in logical desktop space
+        // Every coordinate in logical desktop space. Size and position refer to the
+        // draw area (client area), without title bar and borders. Use getFullBounds()
+        // for the whole window.
 
         void  resize(MSize sz) const;
         MSize getSize() const;
@@ -169,7 +181,15 @@ namespace MW {
         void   setTopLeftCorner(MPoint p) const;
         MPoint getTopLeftCorner() const;
 
-        MRect getRect() const;
+        MRect getRect() const;          // draw area
+        MRect getFullBounds() const;    // including decorations and resize borders
+
+        // Space of the pointer positions in this window's events, and of getCursorPos()
+        void        setPointerCoordSpace(MCoordSpace space) const;
+        MCoordSpace getPointerCoordSpace() const;   // Local if the window is gone
+
+        // Cursor position in this window's pointer coordinate space
+        MPoint getCursorPos() const;
 
         void        setWindowMode(MWindowMode mode) const;
         MWindowMode getWindowMode() const;

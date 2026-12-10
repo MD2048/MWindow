@@ -26,8 +26,9 @@ namespace MW {
         struct MWindowState {
             bool focused = false;
             DWORD windowStyle = 0;      // saved before entering fullscreen
-            RECT currentRect{};         // avoids comparing floats
-            RECT preFullscreenRect{};   // not adjusted for physical DPI
+            RECT currentRect{};         // draw area, physical screen px; avoids comparing floats
+            RECT frameRect{};           // whole window (GetWindowRect equivalent), physical
+            RECT preFullscreenRect{};   // draw area, not adjusted for physical DPI
                                         // exstyle is always WS_EX_APPWINDOW
             MWindowDesc desc{};
 
@@ -54,6 +55,20 @@ namespace MW {
 
         HICON icon_handle = nullptr;     // owned; DestroyIcon'd on replace/destroy
         HCURSOR cursor_handle = nullptr; // owned; DestroyCursor'd on replace/destroy
+
+        // Draw area in physical screen px as last reported by the OS. Main thread only,
+        // written by creation, WM_MOVE and WM_SIZE; never holds a pending request.
+        RECT liveClientRect{};
+
+        // DPI Windows currently uses for this window's title bar and borders. Read once at
+        // creation, then kept up to date by WM_DPICHANGED. Main thread only.
+        UINT windowDpi = 96;
+
+        // Requested draw area (physical), set only while placeWindow() is inside SetWindowPos
+        std::optional<RECT> placement;
+
+        // SetWindowPos for a requested draw area, safe across monitors with different DPI
+        void placeWindow(const RECT& client, DWORD style, UINT flags);
 
         bool mouseCaptured = false;
         bool captureHidCursor = false;   // whether *this* capture session called ShowCursor(FALSE)
@@ -115,6 +130,24 @@ namespace MW {
         MPoint getTopLeftCorner() const override;
 
         MRect getRect() const override;
+        MRect getFullBounds() const override;
+
+        void setPointerCoordSpace(MCoordSpace space) override;
+        MCoordSpace getPointerCoordSpace() const override;
+        MPoint getCursorPos() const override;
+
+        // Main thread only. `global` is the logical desktop position of the physical
+        // point `phys`; returns the position to put into this window's events.
+        MPoint toEventSpace(POINT phys, MPoint global) const;
+        RECT& getLiveClientRect() { return liveClientRect; }
+        void setWindowDpi(UINT dpi) { windowDpi = dpi; }
+        // For WM_DPICHANGED: the placement in progress, handed out at most once so a window
+        // straddling two monitors can't bounce between their scales forever.
+        std::optional<RECT> takePlacement() {
+            auto p = placement;
+            placement.reset();
+            return p;
+        }
 
         void setWindowMode(MWindowMode mode) override;
         MWindowMode getWindowMode() const override;
