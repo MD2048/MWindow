@@ -147,10 +147,10 @@ int main()
     desc.icon = makeCheckerIcon(32, 255, 0, 0, 0, 0, 255); // red/blue checkerboard
     desc.cursor = makeCrosshairCursor(32, 255, 255, 0);    // yellow crosshair
 
+    desc.monitor = 0;
     if (auto primary = getPrimaryMonitor()) {
         desc.monitor = primary->id;
     }
-    desc.monitor = 0;
 
     MWindowView window = MWindow::create(desc);
     if (!window) {
